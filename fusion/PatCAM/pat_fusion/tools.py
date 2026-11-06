@@ -97,3 +97,62 @@ def fusion_tool_to_pat(tool, gauge_length=None):
         },
         notes,
     )
+
+
+TOOL_KINDS = ["flat end mill", "ball end mill", "bull nose end mill"]
+
+
+def custom_tool(kind, number, diameter, corner_radius, flute_length, stickout, holder_diameter, holder_length, name=None):
+    """A Pat tool from dimensions typed into the dialog (all mm).
+
+    ``stickout`` is the length out of the holder, ``holder_length`` the
+    holder's height; the gauge length is their sum.
+    """
+    if diameter <= 0:
+        raise ValueError("tool diameter must be positive")
+    if flute_length <= 0 or stickout < flute_length:
+        raise ValueError("flute length must be positive and no longer than the stick-out")
+    if holder_diameter <= 0 or holder_length <= 0:
+        raise ValueError("holder diameter and length must be positive")
+    fusion = {
+        "type": kind,
+        "unit": "millimeters",
+        "description": name or "%g mm %s" % (diameter, kind),
+        "geometry": {"DC": diameter, "RE": corner_radius, "LCF": flute_length, "LB": stickout, "SFDM": diameter},
+        "holder": {"segments": [{"height": holder_length, "lower-diameter": holder_diameter, "upper-diameter": holder_diameter}]},
+        "post-process": {"number": int(number)},
+    }
+    td, _ = fusion_tool_to_pat(fusion, gauge_length=stickout + holder_length)
+    return td
+
+
+def tool_kind(td):
+    """'flat', 'ball' or 'bull' from a Pat tool definition."""
+    c = td["segments"][0]
+    r = c.get("corner_radius", 0.0)
+    if r <= 0:
+        return "flat"
+    return "ball" if abs(r - c["diameter"] / 2.0) < 1e-6 else "bull"
+
+
+def tool_label(td):
+    """One-line description for a dropdown, e.g. 'T3  Ø6 ball, 15 flute, 80 gauge  (6mm ball)'."""
+    c = td["segments"][0]
+    kind = tool_kind(td)
+    extra = " R%g" % c["corner_radius"] if kind == "bull" else ""
+    return "T%d  Ø%g %s%s, %g flute, %g gauge  (%s)" % (
+        td["number"], c["diameter"], kind, extra, c["length"], td["gauge_length"], td["name"])
+
+
+def tool_summary(td):
+    """Multi-line description of a tool assembly for the dialog."""
+    lines = []
+    for s in td["segments"]:
+        if "diameter" in s:
+            d = "Ø%g" % s["diameter"]
+        else:
+            d = "Ø%g→%g" % (s["diameter_bottom"], s["diameter_top"])
+        r = " R%g" % s["corner_radius"] if s.get("corner_radius") else ""
+        lines.append("%s %s%s × %g mm" % (s["kind"], d, r, s["length"]))
+    lines.append("gauge length %g mm" % td["gauge_length"])
+    return "\n".join(lines)

@@ -60,6 +60,23 @@ class ToolConversion(unittest.TestCase):
         self.assertEqual(t["gauge_length"], 100.0)
         self.assertTrue(any("no holder" in n for n in notes))
 
+    def test_custom_bull(self):
+        t = tools.custom_tool("bull nose end mill", 4, 10, 1, 20, 35, 32, 40)
+        self.assertEqual(t["number"], 4)
+        self.assertEqual(t["gauge_length"], 75.0)
+        self.assertEqual(t["segments"][0], {"kind": "cutter", "length": 20.0, "diameter": 10.0, "corner_radius": 1.0})
+        self.assertEqual(t["segments"][1]["length"], 15.0)
+        self.assertEqual(tools.tool_kind(t), "bull")
+        self.assertIn("T4  Ø10 bull R1, 20 flute, 75 gauge", tools.tool_label(t))
+        self.assertIn("holder Ø32 × 40 mm", tools.tool_summary(t))
+
+    def test_custom_ball_and_errors(self):
+        t = tools.custom_tool("ball end mill", 1, 6, 0, 12, 30, 25, 40)
+        self.assertEqual(t["segments"][0]["corner_radius"], 3.0)
+        self.assertEqual(tools.tool_kind(t), "ball")
+        with self.assertRaises(ValueError):
+            tools.custom_tool("flat end mill", 1, 6, 0, 40, 30, 25, 40)  # flutes longer than stick-out
+
     def test_missing_diameter(self):
         with self.assertRaises(ValueError):
             tools.fusion_tool_to_pat({"type": "flat end mill", "geometry": {}})

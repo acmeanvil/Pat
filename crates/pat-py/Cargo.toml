@@ -16,4 +16,11 @@ pat-core.workspace = true
 pat-mcp = { path = "../pat-mcp" }
 serde_json.workspace = true
 serde.workspace = true
-pyo3 = { version = "0.30", features = ["extension-module", "abi3-py310"] }
+pyo3 = { version = "0.30", features = ["extension-module"] }
+
+[features]
+# abi3 builds load in any CPython >= 3.10, but on Windows they need python3.dll,
+# which Fusion's embedded Python does not ship. fusion/build_addin.py also builds
+# a version-specific module (--no-default-features) for Fusion's Python.
+default = ["abi3"]
+abi3 = ["pyo3/abi3-py310"]

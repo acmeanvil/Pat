@@ -47,9 +47,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      # 3.14 matches Fusion's embedded Python (see FUSION_PYTHON in build_addin.py);
+      # the last version listed is the default interpreter.
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: |
+            3.14
+            3.12
       - run: pip install maturin
       - run: python fusion/build_addin.py ${{ matrix.args }}
       - uses: actions/upload-artifact@v4

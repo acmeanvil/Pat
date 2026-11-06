@@ -46,6 +46,8 @@ STRATEGIES = [
 
 _handlers = []  # keep event handlers alive
 _last = {}  # last job and program, for saving
+_dlg = {}  # Generate dialog state: library sources and the tools listed
+CUSTOM_TOOL = "Custom tool (enter dimensions below)"
 
 
 def app():
@@ -127,45 +129,113 @@ def body_to_stl(body, m, path):
     return verts
 
 
-def setup_tools(setup):
-    """Pat tool definitions for every tool used in the setup."""
+def convert_tools(fusion_tools, where=""):
+    """Pat definitions (with notes) for Fusion Tool objects, skipping duplicates."""
     out, notes, seen = [], [], set()
-    for op in setup.allOperations:
+    for t in fusion_tools:
         try:
-            t = op.tool
             data = json.loads(t.toJson())
-        except Exception:
-            continue
-        try:
             td, n = tools.fusion_tool_to_pat(data)
-        except ValueError as e:
-            notes.append("%s: %s" % (op.name, e))
+        except Exception as e:
+            notes.append("%s: skipped a tool (%s)" % (where or "library", e))
             continue
-        if td["number"] in seen:
+        key = json.dumps(td, sort_keys=True)
+        if key in seen:
             continue
-        seen.add(td["number"])
-        out.append(td)
-        notes += ["T%d: %s" % (td["number"], x) for x in n]
+        seen.add(key)
+        out.append((td, n))
     return out, notes
 
 
-def export_job(setup, machine_path, stock_bodies, fixture_bodies, stock_offset_mm, folder):
-    """Write machine, STL bodies and scene for a setup; returns (Job, notes)."""
+def setup_tools(setup):
+    """Pat tool definitions for every tool used in the setup's operations."""
+    ops = []
+    for op in setup.allOperations:
+        try:
+            ops.append(op.tool)
+        except Exception:
+            pass
+    pairs, notes = convert_tools(ops, setup.name)
+    out, seen = [], set()
+    for td, n in pairs:
+        if td["number"] not in seen:
+            seen.add(td["number"])
+            out.append(td)
+            notes += ["T%d: %s" % (td["number"], x) for x in n]
+    return out, notes
+
+
+def library_sources(cam):
+    """(label, key) for every tool library the dialog can browse.
+
+    ``key`` is "setup", "document" or an ``adsk.core.URL`` of a library.
+    Locations that fail (offline, older Fusion) are skipped.
+    """
+    out = [("Tools used in the setup", "setup")]
+    try:
+        if cam.documentToolLibrary is not None:
+            out.append(("Document tool library", "document"))
+    except Exception:
+        pass
+    try:
+        libs = adsk.cam.CAMManager.get().libraryManager.toolLibraries
+    except Exception:
+        return out
+    L = adsk.cam.LibraryLocations
+    for attr, tag in [("LocalLibraryLocation", "Local"), ("CloudLibraryLocation", "Cloud"),
+                      ("NetworkLibraryLocation", "Network"), ("Fusion360LibraryLocation", "Fusion samples")]:
+        loc = getattr(L, attr, None)
+        if loc is None:
+            continue
+        try:
+            stack, depth = [(libs.urlByLocation(loc), 0)], 0
+            while stack:
+                url, depth = stack.pop(0)
+                for a in libs.childAssetURLs(url):
+                    out.append(("%s: %s" % (tag, a.leafName), a))
+                if depth < 2:
+                    stack += [(f, depth + 1) for f in libs.childFolderURLs(url)]
+        except Exception:
+            continue
+    return out
+
+
+def library_tools(cam, setup, key):
+    """[(pat_def, notes)] for one library source."""
+    if key == "setup":
+        ops = []
+        for op in setup.allOperations:
+            try:
+                ops.append(op.tool)
+            except Exception:
+                pass
+        return convert_tools(ops, setup.name)[0]
+    if key == "document":
+        lib = cam.documentToolLibrary
+    else:
+        lib = adsk.cam.CAMManager.get().libraryManager.toolLibraries.toolLibraryAtURL(key)
+    return convert_tools([lib.item(i) for i in range(lib.count)])[0]
+
+
+def export_job(setup, machine_path, part_bodies, stock_bodies, fixture_bodies, stock_offset_mm, folder, tool_defs=None):
+    """Write machine, STL bodies and scene for a setup; returns (Job, notes, wcs).
+
+    ``part_bodies`` empty means the setup's Model; ``tool_defs`` None means
+    the tools used by the setup's operations.
+    """
     m = wcs_matrix(setup)
     job = Job(folder)
     job.write_machine(machine_path)
     bodies, lo, hi = [], [1e18] * 3, [-1e18] * 3
-    k = 0
-    for entity in setup.models:
-        for b in bodies_of(entity):
-            k += 1
-            name = "part_%d.stl" % k
-            for v in body_to_stl(b, m, job.path(name)):
-                lo = [min(a, c) for a, c in zip(lo, v)]
-                hi = [max(a, c) for a, c in zip(hi, v)]
-            bodies.append({"name": b.name or name, "role": "part", "stl": name})
+    parts = list(part_bodies) or [b for entity in setup.models for b in bodies_of(entity)]
+    for k, b in enumerate(parts, 1):
+        name = "part_%d.stl" % k
+        for v in body_to_stl(b, m, job.path(name)):
+            lo = [min(a, c) for a, c in zip(lo, v)]
+            hi = [max(a, c) for a, c in zip(hi, v)]
+        bodies.append({"name": b.name or name, "role": "part", "stl": name})
     if not bodies:
-        raise PatError("The setup has no model bodies.")
+        raise PatError("No part to machine: select Part bodies in the dialog, or set the setup's Model.")
     if stock_bodies:
         for i, b in enumerate(stock_bodies):
             name = "stock_%d.stl" % (i + 1)
@@ -178,9 +248,11 @@ def export_job(setup, machine_path, stock_bodies, fixture_bodies, stock_offset_m
         name = "fixture_%d.stl" % (i + 1)
         body_to_stl(b, m, job.path(name))
         bodies.append({"name": b.name or name, "role": "fixture", "stl": name})
-    tool_defs, notes = setup_tools(setup)
+    notes = []
+    if tool_defs is None:
+        tool_defs, notes = setup_tools(setup)
     if not tool_defs:
-        raise PatError("No tools found: add at least one operation with a tool to the setup.")
+        raise PatError("No tools found: the setup's operations use no tools.")
     job.write_scene(scene.scene_toml(tool_defs, bodies))
     job.load()
     return job, notes, m
@@ -285,7 +357,10 @@ class GenerateCreated(adsk.core.CommandCreatedEventHandler):
             sdd = inputs.addDropDownCommandInput("strategy", "Strategy", adsk.core.DropDownStyles.TextListDropDownStyle)
             for i, (label, _) in enumerate(STRATEGIES):
                 sdd.listItems.add(label, i == 0)
-            inputs.addIntegerSpinnerCommandInput("tool", "Tool number", 1, 999, 1, int(settings.get("tool", 1)))
+            pt = inputs.addSelectionInput("part", "Part bodies", "Bodies to machine (empty: the setup's Model)")
+            pt.addSelectionFilter("Bodies")
+            pt.setSelectionLimits(0, 0)
+            add_tool_inputs(inputs, cam, settings)
             st = inputs.addSelectionInput("stock", "Stock bodies", "Optional: bodies to use as stock")
             st.addSelectionFilter("Bodies")
             st.setSelectionLimits(0, 0)
@@ -302,6 +377,108 @@ class GenerateCreated(adsk.core.CommandCreatedEventHandler):
             on_exec = GenerateExecute()
             cmd.execute.add(on_exec)
             _handlers.append(on_exec)
+            on_change = GenerateChanged()
+            cmd.inputChanged.add(on_change)
+            _handlers.append(on_change)
+        except Exception:
+            ui().messageBox(traceback.format_exc(), "Pat")
+
+
+def add_tool_inputs(inputs, cam, settings):
+    """Tool library and tool dropdowns, the chosen tool's details, custom fields."""
+    _dlg["sources"] = library_sources(cam)
+    lib = inputs.addDropDownCommandInput("library", "Tool library", adsk.core.DropDownStyles.TextListDropDownStyle)
+    for i, (label, _) in enumerate(_dlg["sources"]):
+        lib.listItems.add(label, i == 0)
+    inputs.addDropDownCommandInput("tool", "Tool", adsk.core.DropDownStyles.TextListDropDownStyle)
+    inputs.addTextBoxCommandInput("tool_info", "Tool details", "", 6, True)
+
+    c = settings.get("custom_tool", {})
+    g = inputs.addGroupCommandInput("custom", "Custom tool")
+    ch = g.children
+    kd = ch.addDropDownCommandInput("c_kind", "Type", adsk.core.DropDownStyles.TextListDropDownStyle)
+    for k in tools.TOOL_KINDS:
+        kd.listItems.add(k, k == c.get("kind", tools.TOOL_KINDS[0]))
+    ch.addIntegerSpinnerCommandInput("c_number", "Tool number", 1, 999, 1, int(c.get("number", 1)))
+
+    def mm(key, default):
+        return adsk.core.ValueInput.createByReal(float(c.get(key, default)) / 10.0)  # cm internally
+
+    ch.addValueInput("c_diameter", "Diameter", "mm", mm("diameter", 6.0))
+    ch.addValueInput("c_corner", "Corner radius (bull nose)", "mm", mm("corner", 0.5))
+    ch.addValueInput("c_flute", "Flute length", "mm", mm("flute", 15.0))
+    ch.addValueInput("c_stickout", "Stick-out from holder", "mm", mm("stickout", 30.0))
+    ch.addValueInput("c_holder_d", "Holder diameter", "mm", mm("holder_d", 32.0))
+    ch.addValueInput("c_holder_l", "Holder length", "mm", mm("holder_l", 40.0))
+    fill_tools(inputs, cam, settings.get("tool_label"))
+
+
+def fill_tools(inputs, cam, prefer=None):
+    """List the selected library's tools (plus the custom option)."""
+    dd = inputs.itemById("tool")
+    key = _dlg["sources"][inputs.itemById("library").selectedItem.index][1]
+    setup = cam.setups.item(inputs.itemById("setup").selectedItem.index) if cam.setups.count else None
+    err = None
+    try:
+        found = library_tools(cam, setup, key) if (setup or key != "setup") else []
+    except Exception as e:
+        found, err = [], str(e)
+    _dlg["tools"] = [td for td, _ in found]
+    dd.listItems.clear()
+    labels = [tools.tool_label(td) for td in _dlg["tools"]]
+    pick = labels.index(prefer) if prefer in labels else 0
+    for i, label in enumerate(labels):
+        dd.listItems.add(label, i == pick)
+    dd.listItems.add(CUSTOM_TOOL, not labels or prefer == CUSTOM_TOOL)
+    show_tool(inputs, err)
+
+
+def show_tool(inputs, err=None):
+    custom = inputs.itemById("tool").selectedItem.name == CUSTOM_TOOL
+    inputs.itemById("custom").isVisible = custom
+    info = inputs.itemById("tool_info")
+    if err:
+        info.text = "Could not read this library: " + err
+    elif custom:
+        info.text = "Enter the tool's dimensions under Custom tool. Stick-out is measured from the holder face."
+    else:
+        info.text = tools.tool_summary(_dlg["tools"][inputs.itemById("tool").selectedItem.index])
+
+
+def custom_values(inputs):
+    def v(i):
+        return inputs.itemById(i).value * 10.0  # cm -> mm
+
+    return {
+        "kind": inputs.itemById("c_kind").selectedItem.name, "number": inputs.itemById("c_number").value,
+        "diameter": v("c_diameter"), "corner": v("c_corner"), "flute": v("c_flute"),
+        "stickout": v("c_stickout"), "holder_d": v("c_holder_d"), "holder_l": v("c_holder_l"),
+    }
+
+
+def chosen_tool(inputs):
+    """The Pat tool definition picked in the dialog."""
+    item = inputs.itemById("tool").selectedItem
+    if item.name != CUSTOM_TOOL:
+        return _dlg["tools"][item.index]
+    c = custom_values(inputs)
+    try:
+        return tools.custom_tool(c["kind"], c["number"], c["diameter"], c["corner"], c["flute"],
+                                 c["stickout"], c["holder_d"], c["holder_l"])
+    except ValueError as e:
+        raise PatError("Custom tool: %s." % e)
+
+
+class GenerateChanged(adsk.core.InputChangedEventHandler):
+    def notify(self, args):
+        try:
+            changed = args.input.id
+            inputs = args.input.parentCommand.commandInputs  # args.inputs is only the changed input's group
+            from_setup = _dlg["sources"][inputs.itemById("library").selectedItem.index][1] == "setup"
+            if changed == "library" or (changed == "setup" and from_setup):
+                fill_tools(inputs, cam_product())
+            elif changed == "tool":
+                show_tool(inputs)
         except Exception:
             ui().messageBox(traceback.format_exc(), "Pat")
 
@@ -319,14 +496,16 @@ class GenerateExecute(adsk.core.CommandEventHandler):
                 if not machine:
                     return
             strategy = STRATEGIES[inputs.itemById("strategy").selectedItem.index][1]
-            tool = inputs.itemById("tool").value
+            tool_def = chosen_tool(inputs)
+            tool = tool_def["number"]
             sel = lambda i: [inputs.itemById(i).selection(k).entity for k in range(inputs.itemById(i).selectionCount)]  # noqa: E731
             val = lambda i: inputs.itemById(i).value * 10.0  # noqa: E731 (cm -> mm)
-            save_settings(dict(load_settings(), machine=machine, tool=tool))
+            bodies = lambda i: [adsk.fusion.BRepBody.cast(e) for e in sel(i) if adsk.fusion.BRepBody.cast(e)]  # noqa: E731
+            save_settings(dict(load_settings(), machine=machine, tool_label=inputs.itemById("tool").selectedItem.name,
+                               custom_tool=custom_values(inputs)))
 
-            stock = [adsk.fusion.BRepBody.cast(e) for e in sel("stock") if adsk.fusion.BRepBody.cast(e)]
-            fixtures = [adsk.fusion.BRepBody.cast(e) for e in sel("fixtures") if adsk.fusion.BRepBody.cast(e)]
-            job, notes, m = export_job(setup, machine, stock, fixtures, val("stock_offset"), job_folder(setup.name))
+            job, notes, m = export_job(setup, machine, bodies("part"), bodies("stock"), bodies("fixtures"),
+                                       val("stock_offset"), job_folder(setup.name), [tool_def])
             stepdown, stepover, leave, res = val("stepdown"), val("stepover"), val("leave"), val("resolution")
             if strategy == "rough":
                 r = job.call("rough", tool=tool, params={"stepdown": stepdown, "stepover": stepover, "leave": leave, "resolution": res})
@@ -381,7 +560,7 @@ class CheckExecute(adsk.core.CommandEventHandler):
             if not machine:
                 return
             setup = cam_product().setups.item(inputs.itemById("setup").selectedItem.index)
-            job, _, _ = export_job(setup, machine, [], [], 2.0, job_folder(setup.name))
+            job, _, _ = export_job(setup, machine, [], [], [], 2.0, job_folder(setup.name))
             local = job.path("checked.nc")
             shutil.copyfile(nc, local)
             v = job.call("check_gcode", path="checked.nc", simulate_stock=inputs.itemById("stock").value)
