@@ -547,6 +547,112 @@ impl Voxels {
             .find(|&d| self.material_at(p - dir * d))
             .map(|d| -d)
     }
+
+    /// Extract a boundary surface triangle mesh of the occupied voxels (two
+    /// outward-oriented triangles for each exposed voxel face).
+    pub fn to_surface_mesh(&self) -> Mesh {
+        let mut vertices: Vec<Vec3> = Vec::new();
+        let mut triangles: Vec<[u32; 3]> = Vec::new();
+        let r = self.res;
+        let o = self.origin;
+        let [nx, ny, nz] = self.n;
+
+        let mut push_quad = |p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3| {
+            let base = vertices.len() as u32;
+            vertices.push(p0);
+            vertices.push(p1);
+            vertices.push(p2);
+            vertices.push(p3);
+            triangles.push([base, base + 1, base + 2]);
+            triangles.push([base, base + 2, base + 3]);
+        };
+
+        for bk in 0..self.nb[2] {
+            for bj in 0..self.nb[1] {
+                for bi in 0..self.nb[0] {
+                    if self.occ[(bk * self.nb[1] + bj) * self.nb[0] + bi] == 0 {
+                        continue;
+                    }
+                    let k_end = ((bk + 1) * B).min(nz);
+                    let j_end = ((bj + 1) * B).min(ny);
+                    let i_end = ((bi + 1) * B).min(nx);
+                    for k in bk * B..k_end {
+                        let z0 = o.z + k as f64 * r;
+                        let z1 = z0 + r;
+                        for j in bj * B..j_end {
+                            let y0 = o.y + j as f64 * r;
+                            let y1 = y0 + r;
+                            for i in bi * B..i_end {
+                                if !self.get(i, j, k) {
+                                    continue;
+                                }
+                                let x0 = o.x + i as f64 * r;
+                                let x1 = x0 + r;
+                                // -X face
+                                if i == 0 || !self.get(i - 1, j, k) {
+                                    push_quad(
+                                        Vec3::new(x0, y0, z0),
+                                        Vec3::new(x0, y0, z1),
+                                        Vec3::new(x0, y1, z1),
+                                        Vec3::new(x0, y1, z0),
+                                    );
+                                }
+                                // +X face
+                                if i + 1 >= nx || !self.get(i + 1, j, k) {
+                                    push_quad(
+                                        Vec3::new(x1, y0, z0),
+                                        Vec3::new(x1, y1, z0),
+                                        Vec3::new(x1, y1, z1),
+                                        Vec3::new(x1, y0, z1),
+                                    );
+                                }
+                                // -Y face
+                                if j == 0 || !self.get(i, j - 1, k) {
+                                    push_quad(
+                                        Vec3::new(x0, y0, z0),
+                                        Vec3::new(x1, y0, z0),
+                                        Vec3::new(x1, y0, z1),
+                                        Vec3::new(x0, y0, z1),
+                                    );
+                                }
+                                // +Y face
+                                if j + 1 >= ny || !self.get(i, j + 1, k) {
+                                    push_quad(
+                                        Vec3::new(x0, y1, z0),
+                                        Vec3::new(x0, y1, z1),
+                                        Vec3::new(x1, y1, z1),
+                                        Vec3::new(x1, y1, z0),
+                                    );
+                                }
+                                // -Z face
+                                if k == 0 || !self.get(i, j, k - 1) {
+                                    push_quad(
+                                        Vec3::new(x0, y0, z0),
+                                        Vec3::new(x0, y1, z0),
+                                        Vec3::new(x1, y1, z0),
+                                        Vec3::new(x1, y0, z0),
+                                    );
+                                }
+                                // +Z face
+                                if k + 1 >= nz || !self.get(i, j, k + 1) {
+                                    push_quad(
+                                        Vec3::new(x0, y0, z1),
+                                        Vec3::new(x1, y0, z1),
+                                        Vec3::new(x1, y1, z1),
+                                        Vec3::new(x0, y1, z1),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Mesh {
+            vertices,
+            triangles,
+        }
+    }
 }
 
 /// Is `p` inside the cylinder (z in [z0, z1], radius r) swept by `v` (all

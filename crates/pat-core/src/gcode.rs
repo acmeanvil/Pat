@@ -33,6 +33,9 @@ pub struct Block {
     pub comments: Vec<String>,
     pub block_delete: bool,
     pub oword: Option<OWord>,
+    /// Standalone controller keyword such as Siemens `TRAORI` / `TRAFOOF`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 impl Block {
@@ -108,6 +111,26 @@ fn parse_line(raw: &str, line: usize) -> Result<Option<Block>, ParseError> {
     if let Some(rest) = s.strip_prefix('/') {
         block_delete = true;
         s = rest;
+    }
+
+    // Standalone Siemens 840D TCP commands (TRAORI / TRAFOOF), optionally preceded by N###.
+    let mut cmd_check = s;
+    if cmd_check.starts_with(['N', 'n']) {
+        let rest = cmd_check[1..].trim_start_matches(|c: char| c.is_ascii_digit());
+        if !rest.is_empty() && rest.len() < cmd_check.len() - 1 {
+            cmd_check = rest;
+        }
+    }
+    let upper_cmd = cmd_check.to_ascii_uppercase();
+    if matches!(upper_cmd.as_str(), "TRAORI" | "TRAFOOF") {
+        return Ok(Some(Block {
+            line,
+            words: Vec::new(),
+            comments,
+            block_delete,
+            oword: None,
+            command: Some(upper_cmd),
+        }));
     }
 
     // Optional leading line number before an O-word.
@@ -196,6 +219,7 @@ fn parse_line(raw: &str, line: usize) -> Result<Option<Block>, ParseError> {
                     name,
                     keyword: Some(kw),
                 }),
+                command: None,
             }));
         }
         // Fanuc program number; the rest of the line is ordinary words.
@@ -239,6 +263,7 @@ fn parse_line(raw: &str, line: usize) -> Result<Option<Block>, ParseError> {
         comments,
         block_delete,
         oword,
+        command: None,
     }))
 }
 

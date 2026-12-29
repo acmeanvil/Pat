@@ -272,6 +272,14 @@ impl State {
         let mut align = false;
         let mut motion_this_block: Option<Modal> = None;
 
+        if let Some(cmd) = b.command.as_deref() {
+            match cmd {
+                "TRAORI" => self.tcp = true,
+                "TRAFOOF" => self.tcp = false,
+                _ => {}
+            }
+        }
+
         for g in b.all('G') {
             match code(g) {
                 0 => motion_this_block = Some(Modal::Rapid),

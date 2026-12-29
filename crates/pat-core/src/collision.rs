@@ -89,6 +89,11 @@ pub enum Shape {
     Stl {
         path: String,
     },
+    /// In-memory triangle mesh (WCS coordinates), avoiding temporary STL disk I/O.
+    Mesh {
+        vertices: Vec<Vec3>,
+        indices: Vec<[u32; 3]>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +140,19 @@ pub struct SceneDef {
 impl SceneDef {
     pub fn from_toml(src: &str) -> Result<SceneDef, String> {
         toml::from_str(src).map_err(|e| e.to_string())
+    }
+
+    pub fn from_json(src: &str) -> Result<SceneDef, String> {
+        serde_json::from_str(src).map_err(|e| e.to_string())
+    }
+
+    /// Parse either JSON (if starting with `{`) or TOML.
+    pub fn parse(src: &str) -> Result<SceneDef, String> {
+        if src.trim_start().starts_with('{') {
+            Self::from_json(src)
+        } else {
+            Self::from_toml(src)
+        }
     }
 }
 
@@ -299,6 +317,10 @@ fn load_shape(shape: &Shape, dir: Option<&Path>) -> Result<Mesh, String> {
             let bytes = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
             Mesh::from_stl(&bytes).map_err(|e| format!("{}: {e}", p.display()))?
         }
+        Shape::Mesh { vertices, indices } => Mesh {
+            vertices: vertices.clone(),
+            triangles: indices.clone(),
+        },
     })
 }
 

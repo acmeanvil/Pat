@@ -1,18 +1,14 @@
 [build-system]
-requires = ["maturin>=1.5,<2"]
+requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "pat-cam"
-description = "Open-source 3/4/5-axis CAM core: machine kinematics, G-code simulation and posting"
+name = "pat"
+version = "0.1.0"
+description = "Native Rust 3-, 4- and 5-axis CAM Python bindings (pat-core / pat-py)"
 requires-python = ">=3.10"
-license = "MIT OR Apache-2.0"
-classifiers = [
-    "Programming Language :: Rust",
-    "Topic :: Scientific/Engineering",
-]
-dynamic = ["version"]
+license = { text = "MIT OR Apache-2.0" }
 
 [tool.maturin]
 module-name = "pat"
-features = ["pyo3/extension-module"]
+features = ["abi3"]

@@ -434,6 +434,9 @@ enum RotaryMode {
 enum DialectArg {
     LinuxcncJoint,
     FanucTcp,
+    HaasNgc,
+    Grbl,
+    Siemens840d,
 }
 
 fn parse_tool(s: &str) -> Result<(u32, f64), String> {
@@ -468,7 +471,7 @@ fn load_world(
     scene: Option<&Path>,
 ) -> Result<pat_core::collision::World, String> {
     let scene_def = match scene {
-        Some(p) => SceneDef::from_toml(&read(p)?).map_err(|e| format!("{}: {e}", p.display()))?,
+        Some(p) => SceneDef::parse(&read(p)?).map_err(|e| format!("{}: {e}", p.display()))?,
         None => SceneDef::default(),
     };
     let kin = Kinematics::new(m.clone(), m.default_tool_length).map_err(|e| e.to_string())?;
@@ -490,6 +493,9 @@ fn dialect_of(d: DialectArg) -> Dialect {
     match d {
         DialectArg::LinuxcncJoint => Dialect::LinuxcncJoint,
         DialectArg::FanucTcp => Dialect::FanucTcp,
+        DialectArg::HaasNgc => Dialect::HaasNgc,
+        DialectArg::Grbl => Dialect::Grbl,
+        DialectArg::Siemens840d => Dialect::Siemens840d,
     }
 }
 
@@ -674,10 +680,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let prog: ClProgram =
                 serde_json::from_str(&read(&cl)?).map_err(|e| format!("{}: {e}", cl.display()))?;
             let opts = PostOptions {
-                dialect: match dialect {
-                    DialectArg::LinuxcncJoint => Dialect::LinuxcncJoint,
-                    DialectArg::FanucTcp => Dialect::FanucTcp,
-                },
+                dialect: dialect_of(dialect),
                 tolerance,
                 arcs: !no_arcs,
                 ..Default::default()
@@ -886,10 +889,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             if let Some(g) = gcode {
                 let opts = PostOptions {
-                    dialect: match dialect {
-                        DialectArg::LinuxcncJoint => Dialect::LinuxcncJoint,
-                        DialectArg::FanucTcp => Dialect::FanucTcp,
-                    },
+                    dialect: dialect_of(dialect),
                     ..Default::default()
                 };
                 let out = post(&m, &cl, &opts).map_err(|e| e.to_string())?;

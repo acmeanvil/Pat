@@ -113,6 +113,9 @@ pub struct Issue {
     pub severity: Severity,
     pub code: String,
     pub message: String,
+    /// WCS tool-tip position [x, y, z] where the issue occurred, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<[f64; 3]>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -335,6 +338,22 @@ impl<'a> Sim<'a> {
         key: &str,
         message: String,
     ) {
+        let position = self
+            .last_pose
+            .map(|p| [p.tip.x, p.tip.y, p.tip.z])
+            .or_else(|| self.last_tip.map(|p| [p.x, p.y, p.z]));
+        self.issue_keyed_at(line, severity, code, key, message, position);
+    }
+
+    fn issue_keyed_at(
+        &mut self,
+        line: usize,
+        severity: Severity,
+        code: &str,
+        key: &str,
+        message: String,
+        position: Option<[f64; 3]>,
+    ) {
         // One issue per (line, key) keeps reports readable.
         if !self.seen.insert((line, key.to_string())) {
             return;
@@ -348,6 +367,7 @@ impl<'a> Sim<'a> {
             severity,
             code: code.to_string(),
             message,
+            position,
         });
     }
 
@@ -1020,6 +1040,7 @@ impl<'a> Sim<'a> {
         };
         for c in world.check(kin, q, self.tool, class, 0.0) {
             let pose = kin.forward(q);
+            let pos = Some([pose.tip.x, pose.tip.y, pose.tip.z]);
             let at = format!(
                 "tip at X{:.3} Y{:.3} Z{:.3}",
                 pose.tip.x, pose.tip.y, pose.tip.z
@@ -1027,10 +1048,10 @@ impl<'a> Sim<'a> {
             let key = format!("collision:{}:{}", c.a, c.b);
             if c.a.ends_with("cutter") && c.role == crate::collision::Role::Part {
                 let msg = format!("rapid move with the {} inside {} ({at})", c.a, c.b);
-                self.issue_keyed(line, Severity::Error, "rapid_into_part", &key, msg);
+                self.issue_keyed_at(line, Severity::Error, "rapid_into_part", &key, msg, pos);
             } else {
                 let msg = format!("{} hits {} ({at})", c.a, c.b);
-                self.issue_keyed(line, Severity::Error, "collision", &key, msg);
+                self.issue_keyed_at(line, Severity::Error, "collision", &key, msg, pos);
             }
         }
     }
@@ -1068,6 +1089,7 @@ impl<'a> Sim<'a> {
                 severity: Severity::Info,
                 code: "truncated".into(),
                 message: format!("{} more issues not shown", self.dropped),
+                position: None,
             });
         }
         let errors = self

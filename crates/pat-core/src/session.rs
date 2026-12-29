@@ -84,8 +84,11 @@ fn dialect_from(s: Option<&str>) -> Result<Option<Dialect>> {
         None => Ok(None),
         Some("linuxcnc-joint") => Ok(Some(Dialect::LinuxcncJoint)),
         Some("fanuc-tcp") => Ok(Some(Dialect::FanucTcp)),
+        Some("haas-ngc") => Ok(Some(Dialect::HaasNgc)),
+        Some("grbl") => Ok(Some(Dialect::Grbl)),
+        Some("siemens-840d") => Ok(Some(Dialect::Siemens840d)),
         Some(other) => Err(format!(
-            "unknown dialect '{other}' (use linuxcnc-joint or fanuc-tcp)"
+            "unknown dialect '{other}' (use linuxcnc-joint, fanuc-tcp, haas-ngc, grbl, or siemens-840d)"
         )),
     }
 }

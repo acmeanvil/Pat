@@ -22,6 +22,10 @@ use pat_core::collision::{Role, SceneDef, World};
 use pat_core::fiveaxis::{surface_finish, swarf, SurfaceParams, SwarfParams};
 use pat_core::geom::Mesh;
 use pat_core::math::Vec3;
+use pat_core::ops2d::{
+    contour_2d as run_contour_2d, drill_holes, face_mill as run_face_mill,
+    pocket_2d as run_pocket_2d, ContourParams, DrillParams, FaceParams, HoleSpec, PocketParams,
+};
 use pat_core::orient::{select_orientations, OrientOptions};
 use pat_core::plan::{auto_rough, stock_from_world, AutoRoughParams};
 use pat_core::post::ClTool;
@@ -29,6 +33,7 @@ use pat_core::post::{post as post_cl, ClProgram, PostOptions};
 use pat_core::rotary::{rotary_finish, rotary_rough, wrap, RotaryFrame, RotaryParams};
 use pat_core::rough::{machining_frame, rough_with, RoughParams};
 use pat_core::sim::{simulate, SimOptions};
+use pat_core::slot::{trochoidal_slot, SlotParams};
 use pat_core::{Kinematics, MachineDef, Pose};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -64,12 +69,12 @@ fn load_machine(machine_src: &str) -> PyResult<String> {
 
 fn world(
     m: &MachineDef,
-    scene_toml: Option<&str>,
+    scene_src: Option<&str>,
     scene_dir: Option<&str>,
     machine_dir: Option<&str>,
 ) -> PyResult<World> {
-    let scene = match scene_toml {
-        Some(s) => SceneDef::from_toml(s).map_err(err)?,
+    let scene = match scene_src {
+        Some(s) => SceneDef::parse(s).map_err(err)?,
         None => SceneDef::default(),
     };
     let k = Kinematics::new(m.clone(), m.default_tool_length).map_err(err)?;
@@ -163,9 +168,11 @@ fn orient(
 /// Adaptive roughing of the scene's stock to its part with tool `tool`.
 /// `params_json` overrides RoughParams fields (the cutter comes from the
 /// tool). With `auto`, 3+2 orientations are chosen automatically; otherwise
-/// the tool stays along `axis`. Returns {"cl": CL program, "summary": ...}.
+/// the tool stays along `axis`. With `return_stock_mesh=True`, also returns
+/// `stock_mesh` (`{vertices, indices}`) for in-process stock visualization.
+/// Returns {"cl": CL program, "summary": ..., "stock_mesh": ...}.
 #[pyfunction]
-#[pyo3(signature = (machine_src, scene_toml, tool, params_json=None, axis=None, auto=false, scene_dir=None, machine_dir=None))]
+#[pyo3(signature = (machine_src, scene_toml, tool, params_json=None, axis=None, auto=false, scene_dir=None, machine_dir=None, return_stock_mesh=false))]
 #[allow(clippy::too_many_arguments)]
 fn rough(
     machine_src: &str,
@@ -176,6 +183,7 @@ fn rough(
     auto: bool,
     scene_dir: Option<&str>,
     machine_dir: Option<&str>,
+    return_stock_mesh: bool,
 ) -> PyResult<String> {
     let m = machine(machine_src)?;
     let w = world(&m, Some(scene_toml), scene_dir, machine_dir)?;
@@ -234,6 +242,182 @@ fn rough(
         coolant: true,
         moves,
     };
+    let mut payload = serde_json::json!({ "cl": cl, "summary": summary });
+    if return_stock_mesh {
+        let sm = stock.to_surface_mesh();
+        let verts: Vec<[f64; 3]> = sm.vertices.iter().map(|v| [v.x, v.y, v.z]).collect();
+        payload["stock_mesh"] = serde_json::json!({
+            "vertices": verts,
+            "indices": sm.triangles,
+        });
+    }
+    serde_json::to_string(&payload).map_err(err)
+}
+
+/// 2D face milling across a rectangular XY region in WCS.
+/// Returns {"cl", "summary"}.
+#[pyfunction]
+#[pyo3(signature = (params_json, tool_number=1, tool_length=80.0, spindle_rpm=8000.0))]
+fn face_mill(
+    params_json: &str,
+    tool_number: u32,
+    tool_length: f64,
+    spindle_rpm: f64,
+) -> PyResult<String> {
+    let fp: FaceParams = opts(Some(params_json))?;
+    let r = run_face_mill(&fp);
+    let cl = ClProgram {
+        name: format!("2D Face T{tool_number}"),
+        tool: ClTool {
+            number: tool_number,
+            length: tool_length,
+            diameter: Some(fp.tool_diameter),
+        },
+        spindle_rpm: Some(spindle_rpm),
+        coolant: true,
+        moves: r.moves,
+    };
+    let summary = serde_json::json!({
+        "levels": r.levels,
+        "cut_length_mm": r.cut_length_mm,
+        "warnings": r.warnings,
+    });
+    serde_json::to_string(&serde_json::json!({ "cl": cl, "summary": summary })).map_err(err)
+}
+
+/// 2D contour/profile milling along one or more closed XY polygon loops (JSON `[[[x,y], ...], ...]`).
+/// Returns {"cl", "summary"}.
+#[pyfunction]
+#[pyo3(signature = (loops_json, params_json=None, tool_number=1, tool_length=80.0, spindle_rpm=10000.0))]
+fn contour_2d(
+    loops_json: &str,
+    params_json: Option<&str>,
+    tool_number: u32,
+    tool_length: f64,
+    spindle_rpm: f64,
+) -> PyResult<String> {
+    let loops: Vec<Vec<[f64; 2]>> = serde_json::from_str(loops_json).map_err(err)?;
+    let cp: ContourParams = opts(params_json)?;
+    let r = run_contour_2d(&loops, &cp);
+    let cl = ClProgram {
+        name: format!("2D Contour T{tool_number}"),
+        tool: ClTool {
+            number: tool_number,
+            length: tool_length,
+            diameter: Some(cp.tool_diameter),
+        },
+        spindle_rpm: Some(spindle_rpm),
+        coolant: true,
+        moves: r.moves,
+    };
+    let summary = serde_json::json!({
+        "levels": r.levels,
+        "cut_length_mm": r.cut_length_mm,
+        "warnings": r.warnings,
+    });
+    serde_json::to_string(&serde_json::json!({ "cl": cl, "summary": summary })).map_err(err)
+}
+
+/// 2D pocket clearing inside a closed XY boundary polygon (JSON `[[x,y], ...]`).
+/// Returns {"cl", "summary"}.
+#[pyfunction]
+#[pyo3(signature = (boundary_json, params_json=None, tool_number=1, tool_length=80.0, spindle_rpm=10000.0))]
+fn pocket_2d(
+    boundary_json: &str,
+    params_json: Option<&str>,
+    tool_number: u32,
+    tool_length: f64,
+    spindle_rpm: f64,
+) -> PyResult<String> {
+    let boundary: Vec<[f64; 2]> = serde_json::from_str(boundary_json).map_err(err)?;
+    let pp: PocketParams = opts(params_json)?;
+    let r = run_pocket_2d(&boundary, &pp);
+    let cl = ClProgram {
+        name: format!("2D Pocket T{tool_number}"),
+        tool: ClTool {
+            number: tool_number,
+            length: tool_length,
+            diameter: Some(pp.tool_diameter),
+        },
+        spindle_rpm: Some(spindle_rpm),
+        coolant: true,
+        moves: r.moves,
+    };
+    let summary = serde_json::json!({
+        "levels": r.levels,
+        "cut_length_mm": r.cut_length_mm,
+        "warnings": r.warnings,
+    });
+    serde_json::to_string(&serde_json::json!({ "cl": cl, "summary": summary })).map_err(err)
+}
+
+/// Drilling / spot / peck (G83) / rigid tapping (G84) cycle over a JSON list of HoleSpec objects.
+/// Returns {"cl", "summary"}.
+#[pyfunction]
+#[pyo3(signature = (holes_json, params_json=None, tool_number=2, tool_length=90.0, tool_diameter=6.0))]
+fn drill(
+    holes_json: &str,
+    params_json: Option<&str>,
+    tool_number: u32,
+    tool_length: f64,
+    tool_diameter: f64,
+) -> PyResult<String> {
+    let holes: Vec<HoleSpec> = serde_json::from_str(holes_json).map_err(err)?;
+    let dp: DrillParams = opts(params_json)?;
+    let r = drill_holes(&holes, &dp);
+    let cl = ClProgram {
+        name: format!("Drill ({:?}) T{tool_number}", dp.cycle),
+        tool: ClTool {
+            number: tool_number,
+            length: tool_length,
+            diameter: Some(tool_diameter),
+        },
+        spindle_rpm: Some(dp.spindle_rpm),
+        coolant: true,
+        moves: r.moves,
+    };
+    let summary = serde_json::json!({
+        "hole_count": r.hole_count,
+        "cycle": r.cycle,
+        "canned_gcode_hint": r.canned_gcode_hint,
+        "warnings": r.warnings,
+    });
+    serde_json::to_string(&serde_json::json!({ "cl": cl, "summary": summary })).map_err(err)
+}
+
+/// High-speed trochoidal slotting along a 2D centreline (`[[x,y], ...]`).
+/// Returns {"cl", "summary"}.
+#[pyfunction]
+#[pyo3(signature = (centerline_json, params_json=None, tool_number=1, tool_length=80.0, spindle_rpm=10000.0))]
+fn slot(
+    centerline_json: &str,
+    params_json: Option<&str>,
+    tool_number: u32,
+    tool_length: f64,
+    spindle_rpm: f64,
+) -> PyResult<String> {
+    let centerline: Vec<[f64; 2]> = serde_json::from_str(centerline_json).map_err(err)?;
+    let sp: SlotParams = opts(params_json)?;
+    let r = trochoidal_slot(&centerline, &sp);
+    let cl = ClProgram {
+        name: format!("Trochoidal Slot T{tool_number}"),
+        tool: ClTool {
+            number: tool_number,
+            length: tool_length,
+            diameter: Some(sp.cutter.radius * 2.0),
+        },
+        spindle_rpm: Some(spindle_rpm),
+        coolant: true,
+        moves: r.moves,
+    };
+    let summary = serde_json::json!({
+        "levels": r.levels,
+        "loops": r.loops,
+        "loop_radius": r.loop_radius,
+        "max_engagement_mm": r.max_engagement_mm,
+        "max_engagement_ratio": r.max_engagement_ratio,
+        "warnings": r.warnings,
+    });
     serde_json::to_string(&serde_json::json!({ "cl": cl, "summary": summary })).map_err(err)
 }
 
@@ -528,6 +712,11 @@ fn pat_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reach, m)?)?;
     m.add_function(wrap_pyfunction!(orient, m)?)?;
     m.add_function(wrap_pyfunction!(rough, m)?)?;
+    m.add_function(wrap_pyfunction!(face_mill, m)?)?;
+    m.add_function(wrap_pyfunction!(contour_2d, m)?)?;
+    m.add_function(wrap_pyfunction!(pocket_2d, m)?)?;
+    m.add_function(wrap_pyfunction!(drill, m)?)?;
+    m.add_function(wrap_pyfunction!(slot, m)?)?;
     m.add_function(wrap_pyfunction!(rotary, m)?)?;
     m.add_function(wrap_pyfunction!(wrap_paths, m)?)?;
     m.add_function(wrap_pyfunction!(surface, m)?)?;

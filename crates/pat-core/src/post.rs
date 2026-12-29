@@ -68,6 +68,30 @@ pub struct ClProgram {
 pub enum Dialect {
     LinuxcncJoint,
     FanucTcp,
+    HaasNgc,
+    Grbl,
+    #[serde(rename = "siemens-840d", alias = "siemens840d")]
+    Siemens840d,
+}
+
+impl Dialect {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Dialect::LinuxcncJoint => "linuxcnc-joint",
+            Dialect::FanucTcp => "fanuc-tcp",
+            Dialect::HaasNgc => "haas-ngc",
+            Dialect::Grbl => "grbl",
+            Dialect::Siemens840d => "siemens-840d",
+        }
+    }
+
+    pub fn is_tcp(self) -> bool {
+        matches!(self, Dialect::FanucTcp | Dialect::HaasNgc | Dialect::Siemens840d)
+    }
+
+    pub fn uses_inverse_time(self) -> bool {
+        matches!(self, Dialect::LinuxcncJoint)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -171,17 +195,16 @@ pub fn post(def: &MachineDef, cl: &ClProgram, opts: &PostOptions) -> Result<Post
                         ));
                     }
                 }
-                match opts.dialect {
-                    Dialect::FanucTcp => w.tcp_feed(&q, &pose, feed),
-                    Dialect::LinuxcncJoint => {
-                        let mut out = Vec::new();
-                        linearize(&kin, opts, pa, &pose, qa, &q, 0, &mut out)
-                            .map_err(|source| PostError::Move { index, source })?;
-                        let mut a_pose = *pa;
-                        for (p, qq) in out {
-                            w.joint_feed(&qq, &a_pose, &p, feed);
-                            a_pose = p;
-                        }
+                if opts.dialect.is_tcp() {
+                    w.tcp_feed(&q, &pose, feed);
+                } else {
+                    let mut out = Vec::new();
+                    linearize(&kin, opts, pa, &pose, qa, &q, 0, &mut out)
+                        .map_err(|source| PostError::Move { index, source })?;
+                    let mut a_pose = *pa;
+                    for (p, qq) in out {
+                        w.joint_feed(&qq, &a_pose, &p, feed);
+                        a_pose = p;
                     }
                 }
             }
@@ -285,10 +308,7 @@ impl<'a> Writer<'a> {
         self.tool = cl.tool.number;
         let m = self.kin.machine();
         self.line("%");
-        let dialect = match self.opts.dialect {
-            Dialect::LinuxcncJoint => "linuxcnc-joint",
-            Dialect::FanucTcp => "fanuc-tcp",
-        };
+        let dialect = self.opts.dialect.as_str();
         let title = if cl.name.is_empty() {
             "program".to_string()
         } else {
@@ -302,12 +322,20 @@ impl<'a> Writer<'a> {
             "(T{} length {:.3})",
             cl.tool.number, cl.tool.length
         ));
-        self.line("G21 G90 G17 G40 G49 G80 G94");
-        self.line("G54");
-        self.line(&format!("T{} M6", cl.tool.number));
+        match self.opts.dialect {
+            Dialect::Grbl => {
+                self.line("G21 G90 G17 G94");
+                self.line("G54");
+            }
+            _ => {
+                self.line("G21 G90 G17 G40 G49 G80 G94");
+                self.line("G54");
+                self.line(&format!("T{} M6", cl.tool.number));
+            }
+        }
         match self.opts.dialect {
             Dialect::LinuxcncJoint => self.line(&format!("G43 H{}", cl.tool.number)),
-            Dialect::FanucTcp => {}
+            Dialect::FanucTcp | Dialect::HaasNgc | Dialect::Siemens840d | Dialect::Grbl => {}
         }
         if let Some(s) = cl.spindle_rpm {
             self.line(&format!("S{} M3", fmt(s, 0)));
@@ -322,7 +350,15 @@ impl<'a> Writer<'a> {
         if self.inverse_time {
             self.line("G94");
         }
-        self.line("G49");
+        match self.opts.dialect {
+            Dialect::Siemens840d => {
+                if self.tcp_on {
+                    self.line("TRAFOOF");
+                }
+            }
+            Dialect::Grbl => {}
+            _ => self.line("G49"),
+        }
         self.line("M5");
         self.line("M9");
         self.line("M30");
@@ -432,12 +468,11 @@ impl<'a> Writer<'a> {
                     let end = &pending[j - 1].vals;
                     let d = self.opts.decimals_linear;
                     let (ii, jj) = (centre.0 - from[x], centre.1 - from[y]);
-                    let feed = match self.opts.dialect {
-                        Dialect::LinuxcncJoint => {
-                            let minutes: f64 = pending[i..j].iter().map(|p| p.minutes).sum();
-                            fmt(1.0 / minutes.max(1e-6), 3)
-                        }
-                        Dialect::FanucTcp => fmt(pending[j - 1].feed, 1),
+                    let feed = if self.opts.dialect.uses_inverse_time() {
+                        let minutes: f64 = pending[i..j].iter().map(|p| p.minutes).sum();
+                        fmt(1.0 / minutes.max(1e-6), 3)
+                    } else {
+                        fmt(pending[j - 1].feed, 1)
                     };
                     let (tx, ty) = (fmt(end[x], d), fmt(end[y], d));
                     self.line(&format!(
@@ -469,9 +504,10 @@ impl<'a> Writer<'a> {
                         }
                     }
                     if !w.is_empty() {
-                        let f = match self.opts.dialect {
-                            Dialect::LinuxcncJoint => fmt(1.0 / p.minutes.max(1e-6), 3),
-                            Dialect::FanucTcp => fmt(p.feed, 1),
+                        let f = if self.opts.dialect.uses_inverse_time() {
+                            fmt(1.0 / p.minutes.max(1e-6), 3)
+                        } else {
+                            fmt(p.feed, 1)
                         };
                         self.line(&format!("G1{w} F{f}"));
                     }
@@ -483,13 +519,18 @@ impl<'a> Writer<'a> {
 
     fn rapid(&mut self, q: &[f64], pose: &Pose) {
         self.flush();
-        if self.opts.dialect == Dialect::FanucTcp && !self.tcp_on {
+        if self.opts.dialect.is_tcp() && !self.tcp_on {
             // Turn on TCP before the first positioning move.
             let tool = self.tool;
-            self.line(&format!("G43.4 H{tool}"));
+            match self.opts.dialect {
+                Dialect::FanucTcp => self.line(&format!("G43.4 H{tool}")),
+                Dialect::HaasNgc => self.line(&format!("G234 H{tool}")),
+                Dialect::Siemens840d => self.line("TRAORI"),
+                _ => {}
+            }
             self.tcp_on = true;
         }
-        let tip = (self.opts.dialect == Dialect::FanucTcp).then_some(pose.tip);
+        let tip = self.opts.dialect.is_tcp().then_some(pose.tip);
         let w = self.words(q, tip);
         if !w.is_empty() {
             self.line(&format!("G0{w}"));
@@ -547,7 +588,7 @@ fn fit_arc(
         if !same(pts[i], pts[j]) || !same(pts[i], pts[j - 1]) {
             break;
         }
-        if dialect == Dialect::FanucTcp && (pending[j - 1].feed - pending[i].feed).abs() > 1e-9 {
+        if !dialect.uses_inverse_time() && (pending[j - 1].feed - pending[i].feed).abs() > 1e-9 {
             break;
         }
         match circle_fit(&pts[i..=j], x, y, tol, sagitta) {
