@@ -27,6 +27,7 @@ pub mod interp;
 pub mod kinematics;
 pub mod machine;
 pub mod math;
+pub mod modify;
 pub mod ops2d;
 pub mod orient;
 pub mod plan;

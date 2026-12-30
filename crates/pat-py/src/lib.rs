@@ -22,9 +22,13 @@ use pat_core::collision::{Role, SceneDef, World};
 use pat_core::fiveaxis::{surface_finish, swarf, SurfaceParams, SwarfParams};
 use pat_core::geom::Mesh;
 use pat_core::math::Vec3;
+use pat_core::modify::{apply_modify, inspect_passes, ModifyOp};
 use pat_core::ops2d::{
-    contour_2d as run_contour_2d, drill_holes, face_mill as run_face_mill,
-    pocket_2d as run_pocket_2d, ContourParams, DrillParams, FaceParams, HoleSpec, PocketParams,
+    adaptive_2d as run_adaptive_2d, bore_helical, chamfer_2d as run_chamfer_2d, circular_pocket,
+    contour_2d as run_contour_2d, drill_holes, engrave_vbit, face_mill as run_face_mill,
+    pocket_2d as run_pocket_2d, thread_mill as run_thread_mill, trace_3d, Adaptive2dParams,
+    BoreParams, Chamfer2dParams, CircularParams, ContourParams, DrillParams, EngraveParams,
+    FaceParams, HoleSpec, PocketParams, ThreadMillParams, TraceParams,
 };
 use pat_core::orient::{select_orientations, OrientOptions};
 use pat_core::plan::{auto_rough, stock_from_world, AutoRoughParams};
@@ -421,6 +425,252 @@ fn slot(
     serde_json::to_string(&serde_json::json!({ "cl": cl, "summary": summary })).map_err(err)
 }
 
+/// 2D constant-engagement adaptive roughing inside a closed boundary with optional islands.
+#[pyfunction]
+#[pyo3(signature = (boundary_json, islands_json=None, params_json=None, tool_number=1, tool_length=80.0, spindle_rpm=10000.0))]
+fn adaptive_2d(
+    boundary_json: &str,
+    islands_json: Option<&str>,
+    params_json: Option<&str>,
+    tool_number: u32,
+    tool_length: f64,
+    spindle_rpm: f64,
+) -> PyResult<String> {
+    let boundary: Vec<[f64; 2]> = serde_json::from_str(boundary_json).map_err(err)?;
+    let islands: Vec<Vec<[f64; 2]>> = match islands_json {
+        Some(s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(err)?,
+        _ => Vec::new(),
+    };
+    let ap: Adaptive2dParams = opts(params_json)?;
+    let r = run_adaptive_2d(&boundary, &islands, &ap);
+    let cl = ClProgram {
+        name: format!("2D Adaptive T{tool_number}"),
+        tool: ClTool {
+            number: tool_number,
+            length: tool_length,
+            diameter: Some(ap.tool_diameter),
+        },
+        spindle_rpm: Some(spindle_rpm),
+        coolant: true,
+        moves: r.moves,
+    };
+    let summary = serde_json::json!({
+        "levels": r.levels,
+        "cut_length_mm": r.cut_length_mm,
+        "warnings": r.warnings,
+    });
+    serde_json::to_string(&serde_json::json!({ "cl": cl, "summary": summary })).map_err(err)
+}
+
+/// Helical interpolation milling of circular bores (Fusion 2D Bore).
+#[pyfunction]
+#[pyo3(signature = (holes_json, params_json=None, tool_number=3, tool_length=85.0, spindle_rpm=10000.0))]
+fn bore(
+    holes_json: &str,
+    params_json: Option<&str>,
+    tool_number: u32,
+    tool_length: f64,
+    spindle_rpm: f64,
+) -> PyResult<String> {
+    let holes: Vec<HoleSpec> = serde_json::from_str(holes_json).map_err(err)?;
+    let bp: BoreParams = opts(params_json)?;
+    let r = bore_helical(&holes, &bp);
+    let cl = ClProgram {
+        name: format!("2D Bore T{tool_number}"),
+        tool: ClTool {
+            number: tool_number,
+            length: tool_length,
+            diameter: Some(bp.tool_diameter),
+        },
+        spindle_rpm: Some(spindle_rpm),
+        coolant: true,
+        moves: r.moves,
+    };
+    let summary = serde_json::json!({
+        "levels": r.levels,
+        "cut_length_mm": r.cut_length_mm,
+        "warnings": r.warnings,
+    });
+    serde_json::to_string(&serde_json::json!({ "cl": cl, "summary": summary })).map_err(err)
+}
+
+/// 2D Circular pocket clearing with outward spiral passes (Fusion 2D Circular).
+#[pyfunction]
+#[pyo3(signature = (holes_json, params_json=None, tool_number=3, tool_length=85.0, spindle_rpm=10000.0))]
+fn circular(
+    holes_json: &str,
+    params_json: Option<&str>,
+    tool_number: u32,
+    tool_length: f64,
+    spindle_rpm: f64,
+) -> PyResult<String> {
+    let holes: Vec<HoleSpec> = serde_json::from_str(holes_json).map_err(err)?;
+    let cp: CircularParams = opts(params_json)?;
+    let r = circular_pocket(&holes, &cp);
+    let cl = ClProgram {
+        name: format!("2D Circular T{tool_number}"),
+        tool: ClTool {
+            number: tool_number,
+            length: tool_length,
+            diameter: Some(cp.tool_diameter),
+        },
+        spindle_rpm: Some(spindle_rpm),
+        coolant: true,
+        moves: r.moves,
+    };
+    let summary = serde_json::json!({
+        "levels": r.levels,
+        "cut_length_mm": r.cut_length_mm,
+        "warnings": r.warnings,
+    });
+    serde_json::to_string(&serde_json::json!({ "cl": cl, "summary": summary })).map_err(err)
+}
+
+/// Helical interpolation internal thread milling (Fusion 2D Thread).
+#[pyfunction]
+#[pyo3(signature = (holes_json, params_json=None, tool_number=9, tool_length=85.0, spindle_rpm=4500.0))]
+fn thread_mill(
+    holes_json: &str,
+    params_json: Option<&str>,
+    tool_number: u32,
+    tool_length: f64,
+    spindle_rpm: f64,
+) -> PyResult<String> {
+    let holes: Vec<HoleSpec> = serde_json::from_str(holes_json).map_err(err)?;
+    let tp: ThreadMillParams = opts(params_json)?;
+    let r = run_thread_mill(&holes, &tp);
+    let cl = ClProgram {
+        name: format!("2D Thread Mill T{tool_number}"),
+        tool: ClTool {
+            number: tool_number,
+            length: tool_length,
+            diameter: Some(tp.tool_diameter),
+        },
+        spindle_rpm: Some(spindle_rpm),
+        coolant: true,
+        moves: r.moves,
+    };
+    let summary = serde_json::json!({
+        "levels": r.levels,
+        "cut_length_mm": r.cut_length_mm,
+        "warnings": r.warnings,
+    });
+    serde_json::to_string(&serde_json::json!({ "cl": cl, "summary": summary })).map_err(err)
+}
+
+/// 2D Chamfer milling along closed loops with chamfer-mill tip offset (Fusion 2D Chamfer).
+#[pyfunction]
+#[pyo3(signature = (loops_json, params_json=None, tool_number=8, tool_length=80.0, spindle_rpm=10000.0))]
+fn chamfer_2d(
+    loops_json: &str,
+    params_json: Option<&str>,
+    tool_number: u32,
+    tool_length: f64,
+    spindle_rpm: f64,
+) -> PyResult<String> {
+    let loops: Vec<Vec<[f64; 2]>> = serde_json::from_str(loops_json).map_err(err)?;
+    let cp: Chamfer2dParams = opts(params_json)?;
+    let r = run_chamfer_2d(&loops, &cp);
+    let cl = ClProgram {
+        name: format!("2D Chamfer T{tool_number}"),
+        tool: ClTool {
+            number: tool_number,
+            length: tool_length,
+            diameter: Some(cp.tool_diameter),
+        },
+        spindle_rpm: Some(spindle_rpm),
+        coolant: true,
+        moves: r.moves,
+    };
+    let summary = serde_json::json!({
+        "levels": r.levels,
+        "cut_length_mm": r.cut_length_mm,
+        "warnings": r.warnings,
+    });
+    serde_json::to_string(&serde_json::json!({ "cl": cl, "summary": summary })).map_err(err)
+}
+
+/// Centerline Trace along arbitrary 3D polylines (`[[[x,y,z], ...], ...]`).
+#[pyfunction]
+#[pyo3(signature = (paths_json, params_json=None, tool_number=5, tool_length=80.0, tool_diameter=3.0, spindle_rpm=12000.0))]
+fn trace(
+    paths_json: &str,
+    params_json: Option<&str>,
+    tool_number: u32,
+    tool_length: f64,
+    tool_diameter: f64,
+    spindle_rpm: f64,
+) -> PyResult<String> {
+    let paths: Vec<Vec<[f64; 3]>> = serde_json::from_str(paths_json).map_err(err)?;
+    let tp: TraceParams = opts(params_json)?;
+    let r = trace_3d(&paths, &tp);
+    let cl = ClProgram {
+        name: format!("Trace T{tool_number}"),
+        tool: ClTool {
+            number: tool_number,
+            length: tool_length,
+            diameter: Some(tool_diameter),
+        },
+        spindle_rpm: Some(spindle_rpm),
+        coolant: true,
+        moves: r.moves,
+    };
+    let summary = serde_json::json!({
+        "levels": r.levels,
+        "cut_length_mm": r.cut_length_mm,
+        "warnings": r.warnings,
+    });
+    serde_json::to_string(&serde_json::json!({ "cl": cl, "summary": summary })).map_err(err)
+}
+
+/// V-bit centerline Engraving along 2D paths (`[[[x,y], ...], ...]`).
+#[pyfunction]
+#[pyo3(signature = (paths_json, params_json=None, tool_number=10, tool_length=75.0, tool_diameter=6.0, spindle_rpm=14000.0))]
+fn engrave(
+    paths_json: &str,
+    params_json: Option<&str>,
+    tool_number: u32,
+    tool_length: f64,
+    tool_diameter: f64,
+    spindle_rpm: f64,
+) -> PyResult<String> {
+    let paths: Vec<Vec<[f64; 2]>> = serde_json::from_str(paths_json).map_err(err)?;
+    let ep: EngraveParams = opts(params_json)?;
+    let r = engrave_vbit(&paths, &ep);
+    let cl = ClProgram {
+        name: format!("2D Engrave T{tool_number}"),
+        tool: ClTool {
+            number: tool_number,
+            length: tool_length,
+            diameter: Some(tool_diameter),
+        },
+        spindle_rpm: Some(spindle_rpm),
+        coolant: true,
+        moves: r.moves,
+    };
+    let summary = serde_json::json!({
+        "levels": r.levels,
+        "cut_length_mm": r.cut_length_mm,
+        "warnings": r.warnings,
+    });
+    serde_json::to_string(&serde_json::json!({ "cl": cl, "summary": summary })).map_err(err)
+}
+
+/// Inspect passes inside a CL program (returns JSON array of ClPass summaries).
+#[pyfunction]
+fn cl_passes(cl_json: &str) -> PyResult<String> {
+    let cl: ClProgram = serde_json::from_str(cl_json).map_err(err)?;
+    serde_json::to_string(&inspect_passes(&cl)).map_err(err)
+}
+
+/// Apply a post-generation MODIFY filter (Trim / DeletePasses / LeadsAndLinks / ReplaceTool / MoveEntryPosition).
+#[pyfunction]
+fn modify_cl(cl_json: &str, op_json: &str) -> PyResult<String> {
+    let cl: ClProgram = serde_json::from_str(cl_json).map_err(err)?;
+    let op: ModifyOp = serde_json::from_str(op_json).map_err(err)?;
+    serde_json::to_string(&apply_modify(&cl, &op)).map_err(err)
+}
+
 /// Continuous 4-axis roughing (`mode` = "rough") or finishing ("finish")
 /// around the machine's rotary table axis. Returns {"cl", "summary"}.
 #[pyfunction]
@@ -717,6 +967,15 @@ fn pat_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pocket_2d, m)?)?;
     m.add_function(wrap_pyfunction!(drill, m)?)?;
     m.add_function(wrap_pyfunction!(slot, m)?)?;
+    m.add_function(wrap_pyfunction!(adaptive_2d, m)?)?;
+    m.add_function(wrap_pyfunction!(bore, m)?)?;
+    m.add_function(wrap_pyfunction!(circular, m)?)?;
+    m.add_function(wrap_pyfunction!(thread_mill, m)?)?;
+    m.add_function(wrap_pyfunction!(chamfer_2d, m)?)?;
+    m.add_function(wrap_pyfunction!(trace, m)?)?;
+    m.add_function(wrap_pyfunction!(engrave, m)?)?;
+    m.add_function(wrap_pyfunction!(cl_passes, m)?)?;
+    m.add_function(wrap_pyfunction!(modify_cl, m)?)?;
     m.add_function(wrap_pyfunction!(rotary, m)?)?;
     m.add_function(wrap_pyfunction!(wrap_paths, m)?)?;
     m.add_function(wrap_pyfunction!(surface, m)?)?;
