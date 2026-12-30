@@ -19,6 +19,10 @@
 
 use pat_core::access::{cap_directions, reachable_directions, tilt_to_avoid, TiltOptions};
 use pat_core::collision::{Role, SceneDef, World};
+use pat_core::finish3d::{
+    deburr_3d, finish_3d as run_finish_3d, multi_axis_contour as run_multi_axis_contour,
+    DeburrParams, Finish3dMode, Finish3dParams, MultiAxisContourParams, MultiAxisStation,
+};
 use pat_core::fiveaxis::{surface_finish, swarf, SurfaceParams, SwarfParams};
 use pat_core::geom::Mesh;
 use pat_core::math::Vec3;
@@ -34,7 +38,7 @@ use pat_core::orient::{select_orientations, OrientOptions};
 use pat_core::plan::{auto_rough, stock_from_world, AutoRoughParams};
 use pat_core::post::ClTool;
 use pat_core::post::{post as post_cl, ClProgram, PostOptions};
-use pat_core::rotary::{rotary_finish, rotary_rough, wrap, RotaryFrame, RotaryParams};
+use pat_core::rotary::{rotary_contour, rotary_finish, rotary_rough, wrap, RotaryFrame, RotaryParams};
 use pat_core::rough::{machining_frame, rough_with, RoughParams};
 use pat_core::sim::{simulate, SimOptions};
 use pat_core::slot::{trochoidal_slot, SlotParams};
@@ -671,6 +675,150 @@ fn modify_cl(cl_json: &str, op_json: &str) -> PyResult<String> {
     serde_json::to_string(&apply_modify(&cl, &op)).map_err(err)
 }
 
+/// Core 3D finishing strategies (parallel, radial, spiral, flat, project, contour_3d, ramp,
+/// steep_shallow, offset_rough, pencil, corner). Returns {"cl", "summary"}.
+#[pyfunction]
+#[pyo3(signature = (machine_src, scene_src, tool, mode="parallel", params_json=None, paths_json=None, scene_dir=None, machine_dir=None))]
+#[allow(clippy::too_many_arguments)]
+fn finish_3d(
+    machine_src: &str,
+    scene_src: &str,
+    tool: u32,
+    mode: &str,
+    params_json: Option<&str>,
+    paths_json: Option<&str>,
+    scene_dir: Option<&str>,
+    machine_dir: Option<&str>,
+) -> PyResult<String> {
+    let m = machine(machine_src)?;
+    let w = world(&m, Some(scene_src), scene_dir, machine_dir)?;
+    let asm = w
+        .tool(tool)
+        .ok_or_else(|| err(format!("tool T{tool} is not in the scene")))?;
+    let cutter = asm
+        .cutter_shape()
+        .ok_or_else(|| err(format!("tool T{tool} has no cutter section")))?;
+    let mode_enum: Finish3dMode = serde_json::from_str(&format!("\"{mode}\"")).map_err(err)?;
+    let mut fp: Finish3dParams = opts(params_json)?;
+    fp.cutter = cutter;
+    let project_paths: Option<Vec<Vec<[f64; 2]>>> = match paths_json {
+        Some(s) if !s.trim().is_empty() => Some(serde_json::from_str(s).map_err(err)?),
+        _ => None,
+    };
+    let parts: Vec<&Mesh> = w
+        .table_meshes(Role::Part)
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect();
+    let r = run_finish_3d(&parts, m.wcs_origin, mode_enum, &fp, project_paths.as_deref());
+    let cl = ClProgram {
+        name: format!("3D {mode} T{tool}"),
+        tool: ClTool {
+            number: tool,
+            length: asm.def.gauge_length,
+            diameter: Some(cutter.radius * 2.0),
+        },
+        spindle_rpm: Some(12000.0),
+        coolant: true,
+        moves: r.moves,
+    };
+    let summary = serde_json::json!({
+        "mode": r.mode,
+        "levels": r.levels,
+        "cut_length_mm": r.cut_length_mm,
+        "warnings": r.warnings,
+    });
+    serde_json::to_string(&serde_json::json!({ "cl": cl, "summary": summary })).map_err(err)
+}
+
+/// 3D / 5-Axis edge Deburr along sharp convex 3D edge polylines (`[[[x,y,z], ...], ...]`).
+#[pyfunction]
+#[pyo3(signature = (machine_src, scene_src, tool, edges_json, params_json=None, scene_dir=None, machine_dir=None))]
+#[allow(clippy::too_many_arguments)]
+fn deburr(
+    machine_src: &str,
+    scene_src: &str,
+    tool: u32,
+    edges_json: &str,
+    params_json: Option<&str>,
+    scene_dir: Option<&str>,
+    machine_dir: Option<&str>,
+) -> PyResult<String> {
+    let m = machine(machine_src)?;
+    let w = world(&m, Some(scene_src), scene_dir, machine_dir)?;
+    let asm = w
+        .tool(tool)
+        .ok_or_else(|| err(format!("tool T{tool} is not in the scene")))?;
+    let cutter = asm
+        .cutter_shape()
+        .ok_or_else(|| err(format!("tool T{tool} has no cutter section")))?;
+    let k = kin_for_tool(&m, &w, tool)?;
+    let edges: Vec<Vec<[f64; 3]>> = serde_json::from_str(edges_json).map_err(err)?;
+    let mut dp: DeburrParams = opts(params_json)?;
+    dp.cutter = cutter;
+    let r = deburr_3d(&edges, Some(&k), Some(&w), Some(tool), &dp);
+    let cl = ClProgram {
+        name: format!("3D Deburr T{tool}"),
+        tool: ClTool {
+            number: tool,
+            length: asm.def.gauge_length,
+            diameter: Some(cutter.radius * 2.0),
+        },
+        spindle_rpm: Some(12000.0),
+        coolant: true,
+        moves: r.moves,
+    };
+    let summary = serde_json::json!({
+        "levels": r.levels,
+        "cut_length_mm": r.cut_length_mm,
+        "warnings": r.warnings,
+    });
+    serde_json::to_string(&serde_json::json!({ "cl": cl, "summary": summary })).map_err(err)
+}
+
+/// Simultaneous 5-Axis Contour along 3D curves (`[[{"tip":[x,y,z],"axis":[i,j,k]}, ...], ...]`).
+#[pyfunction]
+#[pyo3(signature = (machine_src, scene_src, tool, curves_json, params_json=None, scene_dir=None, machine_dir=None))]
+#[allow(clippy::too_many_arguments)]
+fn multi_axis_contour(
+    machine_src: &str,
+    scene_src: &str,
+    tool: u32,
+    curves_json: &str,
+    params_json: Option<&str>,
+    scene_dir: Option<&str>,
+    machine_dir: Option<&str>,
+) -> PyResult<String> {
+    let m = machine(machine_src)?;
+    let w = world(&m, Some(scene_src), scene_dir, machine_dir)?;
+    let asm = w
+        .tool(tool)
+        .ok_or_else(|| err(format!("tool T{tool} is not in the scene")))?;
+    let cutter = asm
+        .cutter_shape()
+        .ok_or_else(|| err(format!("tool T{tool} has no cutter section")))?;
+    let k = kin_for_tool(&m, &w, tool)?;
+    let curves: Vec<Vec<MultiAxisStation>> = serde_json::from_str(curves_json).map_err(err)?;
+    let mp: MultiAxisContourParams = opts(params_json)?;
+    let r = run_multi_axis_contour(&curves, &k, Some(&w), Some(tool), &mp);
+    let cl = ClProgram {
+        name: format!("Multi-Axis Contour T{tool}"),
+        tool: ClTool {
+            number: tool,
+            length: asm.def.gauge_length,
+            diameter: Some(cutter.radius * 2.0),
+        },
+        spindle_rpm: Some(12000.0),
+        coolant: true,
+        moves: r.moves,
+    };
+    let summary = serde_json::json!({
+        "cut_length_mm": r.cut_length_mm,
+        "warnings": r.warnings,
+    });
+    serde_json::to_string(&serde_json::json!({ "cl": cl, "summary": summary })).map_err(err)
+}
+
 /// Continuous 4-axis roughing (`mode` = "rough") or finishing ("finish")
 /// around the machine's rotary table axis. Returns {"cl", "summary"}.
 #[pyfunction]
@@ -711,9 +859,10 @@ fn rotary(
             rotary_rough(&parts, &sections, &mut stock, &f, m.wcs_origin, &rp)
         }
         "finish" => rotary_finish(&parts, &sections, &f, m.wcs_origin, &rp),
+        "contour" => rotary_contour(&parts, &sections, &f, m.wcs_origin, &rp),
         other => {
             return Err(err(format!(
-                "mode must be \"rough\" or \"finish\", not {other:?}"
+                "mode must be \"rough\", \"finish\", or \"contour\", not {other:?}"
             )))
         }
     };
@@ -976,6 +1125,9 @@ fn pat_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(engrave, m)?)?;
     m.add_function(wrap_pyfunction!(cl_passes, m)?)?;
     m.add_function(wrap_pyfunction!(modify_cl, m)?)?;
+    m.add_function(wrap_pyfunction!(finish_3d, m)?)?;
+    m.add_function(wrap_pyfunction!(deburr, m)?)?;
+    m.add_function(wrap_pyfunction!(multi_axis_contour, m)?)?;
     m.add_function(wrap_pyfunction!(rotary, m)?)?;
     m.add_function(wrap_pyfunction!(wrap_paths, m)?)?;
     m.add_function(wrap_pyfunction!(surface, m)?)?;

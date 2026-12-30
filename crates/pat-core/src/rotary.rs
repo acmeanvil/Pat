@@ -806,6 +806,80 @@ pub fn rotary_finish(
     }
 }
 
+/// 4-axis Rotary Contour: discrete circumferential 360° rings stepped axially by `stepover`
+/// along the rotary axis, following the safe drop-cutter radius at each station.
+pub fn rotary_contour(
+    parts: &[&Mesh],
+    sections: &[(f64, f64)],
+    f: &RotaryFrame,
+    wcs_origin: Vec3,
+    p: &RotaryParams,
+) -> RotaryResult {
+    let mut all = Mesh::default();
+    for m in parts {
+        all.append(m);
+    }
+    let bb = all.aabb();
+    let (x_lo, x_hi, r_max) = cyl_extent(f, &bb);
+    let nt = (360.0 / p.dtheta_deg.max(0.5)).round() as usize;
+    let tr = p.cutter.radius + 1.0;
+    let rmap = radius_map(parts, f, x_lo - tr, x_hi + tr, p.dx, nt, r_max + 1.0);
+    let margin = 1.5 * p.dx.max(p.dtheta_deg.to_radians() * r_max);
+    let limit = rotary_limit(&rmap, &p.cutter, sections, p.leave, margin);
+    let r_safe = r_max + p.clearance + p.leave;
+    let mut em = Emitter {
+        f: *f,
+        wcs: wcs_origin,
+        cutter: p.cutter,
+        stock: None,
+        moves: Vec::new(),
+        last: None,
+        cut_len: 0.0,
+    };
+    let step_x = p.stepover.max(0.25);
+    let dth = p.dtheta_deg.max(1.0).to_radians();
+    let n_th = (TAU / dth).ceil() as usize;
+    let mut levels = Vec::new();
+    let mut x = x_lo;
+    while x <= x_hi + 1e-6 {
+        levels.push(x);
+        let mut down = false;
+        for k in 0..=n_th {
+            let th = (k as f64 / n_th as f64) * TAU;
+            match limit.at_max(x, th).filter(|v| v.is_finite()) {
+                Some(r) => {
+                    if !down {
+                        em.go(x, th, r_safe, None);
+                        em.go(x, th, r, Some(p.plunge_feed));
+                        down = true;
+                    } else {
+                        em.go(x, th, r, Some(p.feed));
+                    }
+                }
+                None => {
+                    if down {
+                        em.retract(r_safe);
+                        down = false;
+                    }
+                }
+            }
+        }
+        if down {
+            em.retract(r_safe);
+        }
+        x += step_x;
+    }
+    RotaryResult {
+        cut_length_mm: em.cut_len,
+        moves: em.moves,
+        levels,
+        removed_mm3: 0.0,
+        remaining_mm3: 0.0,
+        warnings: vec![],
+        overload_fraction: 0.0,
+    }
+}
+
 /// Axial extent of the parts in frame x.
 fn part_x_extent(parts: &[&Mesh], f: &RotaryFrame) -> (f64, f64) {
     parts
