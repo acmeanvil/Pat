@@ -40,7 +40,7 @@ use pat_core::post::ClTool;
 use pat_core::post::{post as post_cl, ClProgram, PostOptions};
 use pat_core::rotary::{rotary_contour, rotary_finish, rotary_rough, wrap, RotaryFrame, RotaryParams};
 use pat_core::rough::{machining_frame, rough_with, RoughParams};
-use pat_core::sim::{simulate, SimOptions};
+use pat_core::sim::{machine_trace, simulate, SimOptions};
 use pat_core::slot::{trochoidal_slot, SlotParams};
 use pat_core::{Kinematics, MachineDef, Pose};
 use pyo3::exceptions::PyValueError;
@@ -121,6 +121,27 @@ fn kin_for_tool(m: &MachineDef, w: &World, tool: u32) -> PyResult<Kinematics> {
         .tool(tool)
         .map_or(m.default_tool_length, |t| t.def.gauge_length);
     Kinematics::new(m.clone(), len).map_err(err)
+}
+
+/// Simulate G-code and return animated machine kinematics trace frames + optional machined stock mesh.
+#[pyfunction]
+#[pyo3(signature = (machine_src, program, options_json=None, scene_toml=None, max_frames=180, scene_dir=None, machine_dir=None))]
+#[allow(clippy::too_many_arguments)]
+fn trace_machine(
+    machine_src: &str,
+    program: &str,
+    options_json: Option<&str>,
+    scene_toml: Option<&str>,
+    max_frames: usize,
+    scene_dir: Option<&str>,
+    machine_dir: Option<&str>,
+) -> PyResult<String> {
+    let m = machine(machine_src)?;
+    let mut o: SimOptions = opts(options_json)?;
+    if scene_toml.is_some() || !m.components.is_empty() {
+        o.world = Some(Arc::new(world(&m, scene_toml, scene_dir, machine_dir)?));
+    }
+    serde_json::to_string(&machine_trace(&m, program, &o, max_frames)).map_err(err)
 }
 
 /// Smallest tilt from `axis` that reaches `tip` without collision; JSON
@@ -1106,6 +1127,7 @@ impl PySession {
 fn pat_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_machine, m)?)?;
     m.add_function(wrap_pyfunction!(check, m)?)?;
+    m.add_function(wrap_pyfunction!(trace_machine, m)?)?;
     m.add_function(wrap_pyfunction!(post, m)?)?;
     m.add_function(wrap_pyfunction!(tilt, m)?)?;
     m.add_function(wrap_pyfunction!(reach, m)?)?;

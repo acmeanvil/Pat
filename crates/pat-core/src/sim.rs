@@ -82,6 +82,9 @@ pub struct SimOptions {
     pub stock_resolution: f64,
     /// Cuts into the part shallower than this are not gouges (mm).
     pub gouge_tolerance: f64,
+    /// Include the remaining voxel stock boundary mesh (`vertices`, `indices`) in the report.
+    #[serde(default)]
+    pub return_stock_mesh: bool,
 }
 
 impl Default for SimOptions {
@@ -103,6 +106,7 @@ impl Default for SimOptions {
             simulate_stock: false,
             stock_resolution: 0.5,
             gouge_tolerance: 0.05,
+            return_stock_mesh: false,
         }
     }
 }
@@ -135,6 +139,14 @@ pub struct TracePoint {
     pub joints: Vec<f64>,
     pub tip: Vec3,
     pub axis: Vec3,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StockMesh {
+    pub vertices: Vec<[f64; 3]>,
+    pub indices: Vec<[u32; 3]>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -153,6 +165,9 @@ pub struct Report {
     /// Material-removal results when stock simulation ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stock: Option<StockReport>,
+    /// Remaining machined voxel stock boundary mesh when `return_stock_mesh` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_mesh: Option<StockMesh>,
     /// Best available total time estimate (seconds).
     pub cycle_time_s: f64,
     /// "acceleration" (look-ahead planner) or "feed-rate" (no acceleration
@@ -161,6 +176,99 @@ pub struct Report {
     pub axis_ranges: Vec<AxisRange>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<Vec<TracePoint>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MachineTraceFrame {
+    pub line: usize,
+    pub rapid: bool,
+    pub tool: Option<u32>,
+    pub joints: Vec<f64>,
+    pub tip: [f64; 3],
+    pub axis: [f64; 3],
+    pub table_t: [f64; 3],
+    pub table_z: [f64; 3],
+    pub head_t: [f64; 3],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MachineTraceReport {
+    pub machine: String,
+    pub axes: Vec<String>,
+    pub rotary_axes: Vec<String>,
+    pub frame_count: usize,
+    pub cycle_time_s: f64,
+    pub frames: Vec<MachineTraceFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock: Option<StockReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_mesh: Option<StockMesh>,
+}
+
+/// Simulate G-code and return downsampled animated machine kinematics frames (plus optional machined stock mesh).
+pub fn machine_trace(
+    def: &MachineDef,
+    program: &str,
+    opts: &SimOptions,
+    max_frames: usize,
+) -> MachineTraceReport {
+    let mut o = opts.clone();
+    o.record_trace = true;
+    let rep = simulate(def, program, &o);
+    let raw = rep.trace.unwrap_or_default();
+    let cap = max_frames.max(2);
+    let stride = (raw.len() / cap).max(1);
+    let kin = Kinematics::new(def.clone(), opts.tool_length.unwrap_or(def.default_tool_length)).ok();
+    let table_link = kin
+        .as_ref()
+        .and_then(|k| k.link("table"))
+        .unwrap_or(Link::Base);
+
+    let mut frames = Vec::with_capacity(raw.len().min(cap + 2));
+    for (idx, tp) in raw.iter().enumerate() {
+        if idx != 0 && idx + 1 != raw.len() && idx % stride != 0 {
+            continue;
+        }
+        let (table_t, table_z, head_t) = if let Some(k) = &kin {
+            let t_iso = k.link_iso(table_link, &tp.joints);
+            let h_iso = k.link_iso(Link::Tool, &tp.joints);
+            let tz = t_iso.apply_vec(Vec3::Z);
+            (
+                [t_iso.t.x, t_iso.t.y, t_iso.t.z],
+                [tz.x, tz.y, tz.z],
+                [h_iso.t.x, h_iso.t.y, h_iso.t.z],
+            )
+        } else {
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [tp.tip.x, tp.tip.y, tp.tip.z])
+        };
+        frames.push(MachineTraceFrame {
+            line: tp.line,
+            rapid: tp.rapid,
+            tool: tp.tool,
+            joints: tp.joints.clone(),
+            tip: [tp.tip.x, tp.tip.y, tp.tip.z],
+            axis: [tp.axis.x, tp.axis.y, tp.axis.z],
+            table_t,
+            table_z,
+            head_t,
+        });
+    }
+
+    MachineTraceReport {
+        machine: def.name.clone(),
+        axes: def.axes.iter().map(|a| a.name.clone()).collect(),
+        rotary_axes: def
+            .axes
+            .iter()
+            .filter(|a| a.is_rotary())
+            .map(|a| a.name.clone())
+            .collect(),
+        frame_count: frames.len(),
+        cycle_time_s: rep.cycle_time_s,
+        frames,
+        stock: rep.stock,
+        stock_mesh: rep.stock_mesh,
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -894,6 +1002,7 @@ impl<'a> Sim<'a> {
                 joints: qb.clone(),
                 tip: pose.tip,
                 axis: pose.axis,
+                tool: self.tool,
             });
         }
         self.q = qb;
@@ -1127,8 +1236,20 @@ impl<'a> Sim<'a> {
             removed_mm3: self.stock_initial - v.volume(),
             remaining_mm3: v.volume(),
         });
+        let stock_mesh = if self.opts.return_stock_mesh {
+            self.stock.as_ref().map(|v| {
+                let sm = v.to_surface_mesh();
+                StockMesh {
+                    vertices: sm.vertices.iter().map(|p| [p.x, p.y, p.z]).collect(),
+                    indices: sm.triangles,
+                }
+            })
+        } else {
+            None
+        };
         Report {
             stock,
+            stock_mesh,
             machine: self.def.name.clone(),
             cycle_time_s,
             cycle_time_model,
