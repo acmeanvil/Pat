@@ -1,6 +1,7 @@
 # Pat architecture
 
-Pat is an open-source (MIT OR Apache-2.0) 3-, 4- and 5-axis toolpath planner.
+Pat is an open-source (MIT OR Apache-2.0) toolpath planner for 3-, 4- and
+5-axis milling, turning and mill/turn.
 Its goal is collision-aware multi-axis toolpaths, high-speed milling
 strategies, and an AI agent that can drive and explain all of it. Fusion is
 the first host, not the only one.
@@ -381,6 +382,63 @@ Verified by replay with collision and stock simulation:
 - both 4-axis patterns replay cleanly, and adaptive keeps fewer than 5% of
   steps above 1.5× load;
 - arc output matches straight-line output in path length and time.
+
+## Turning and mill/turn (done)
+
+- **Machines** (`machine::TurningDef`). An optional `[turning]` section marks
+  a lathe: chuck face, speed limit, CSS, live tooling, sub-spindle, diameter
+  programming. Mill files are unaffected. The WCS Z axis is the spindle
+  centreline, and tools cut on the +X side. `chuck_z` is in the base frame,
+  like `components`. Two-axis lathes get a locked Y axis. Turret tools stand
+  along X or Z (`ToolDef::mount`); a B axis tilts the head instead.
+- **Tools** (`insert`). ISO codes and dimensions become convex outlines of
+  the insert and holder around the control point: the imaginary tip, the
+  chuck-side corner of a groove blade, or the centre of a thread point.
+  Several cutter `segments` of different diameters make a form tool, swept
+  section by section.
+- **Spun profiles** (`spun`). Meshes are projected to (z, r). Radii come out
+  exact on round facets, and milled features give their envelope.
+  `TurnStock2D` keeps turned stock as 0.05 mm slices with exact radii, and
+  its cuts are revolved out of the voxel stock for milling.
+- **Strategies** (`turning`). One function, the lowest safe height of the
+  control point over the profile, gives nose compensation, keeps the trailing
+  edge off material behind shoulders and keeps the holder clear. Facing,
+  roughing, finishing, grooving, parting, threading, drilling and boring use
+  it or the same stock model. Rapids that would touch material become feeds,
+  and material out of reach is reported.
+- **Live tools** (`millturn`). The milling strategies are placed on the face,
+  on the side or around the part, and on a B-axis head at any tilt. Without a
+  Y axis, sideways motion becomes C rotation.
+- **Posts** (`lathe_post`): `fanuc-lathe`, `haas-st`, `linuxcnc-lathe` and
+  `mazak-millturn`, with G18 arcs, diameter or radius X, G96 with G50, G97,
+  feed per revolution or minute, G32/G33 or G76 threads, G12.1 polar
+  interpolation and G43.4 for the B-axis head.
+- **Simulation** (`sim`). While the work turns, insert and holder are swept
+  in the ZX plane against the part, chuck, fixtures and stock, with 3D issue
+  positions. It also checks spindle state, speed limits and tool mounts. Live
+  tools use the milling checks.
+- **G18 arcs.** G2 and G3 in G18 were swapped in the simulator; they now
+  follow the (Z, X) right-hand sense.
+
+Verified by replay with collision and stock simulation in all four dialects:
+a shaft turned complete from bar, each groove and thread type, and the
+live-tool modes (B-axis modes with `mazak-millturn`). G76 cycles and single
+G32/G33 passes remove the same volume.
+
+Known limits:
+- C-axis and live-tool M codes differ between machine builders. Pat writes
+  M154/M155 and M133/M135, or M200/M202 and M203/M205 for Mazak. Check them
+  against the machine's own list.
+- Haas and LinuxCNC face work is written as short X/C moves, not G112 polar
+  interpolation.
+- Lathe cycles G70–G75, multi-start threads and second turrets are not
+  supported.
+- The sub-spindle handover is not simulated. Pat parks the turret and returns
+  the second-side setup.
+- Parted-off pieces and deflection are not modelled. The part model has no
+  thread, so cuts up to 0.9 of the lead deep are accepted while threading.
+- Removed volume in simulator reports comes from voxels and is rough for thin
+  finishing cuts. Planner summaries are exact for round stock.
 
 ## Beyond the roadmap
 

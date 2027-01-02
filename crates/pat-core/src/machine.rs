@@ -128,10 +128,86 @@ pub struct MachineDef {
     /// frame). STL paths are relative to the machine file.
     #[serde(default)]
     pub components: Vec<BodyDef>,
+    /// Present on lathes and mill/turn centres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turning: Option<TurningDef>,
 }
 
 fn default_junction_deviation() -> f64 {
     0.02
+}
+
+fn default_spindle_axis() -> String {
+    "Z".into()
+}
+
+fn default_turning_rpm() -> f64 {
+    4000.0
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Lathe / mill-turn data. The work spindle turns about the WCS Z axis, which
+/// must lie on the spindle centreline, and tools cut on the +X side.
+///
+/// A two-axis lathe may leave out Y: a locked Y axis (limits 0 to 0) is added
+/// so the same kinematics apply.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TurningDef {
+    /// "Z", or "C" for the rotary axis about Z. Other axes are refused.
+    #[serde(default = "default_spindle_axis")]
+    pub spindle_axis: String,
+    /// Chuck face along Z in the base frame at home (like `components`). See
+    /// [`MachineDef::chuck_face_wcs`] for its WCS position.
+    #[serde(default)]
+    pub chuck_z: Option<f64>,
+    #[serde(default = "default_turning_rpm")]
+    pub max_rpm: f64,
+    /// Constant surface speed (G96) is available.
+    #[serde(default = "yes")]
+    pub has_css: bool,
+    #[serde(default)]
+    pub has_live_tooling: bool,
+    #[serde(default)]
+    pub has_sub_spindle: bool,
+    /// Programs give X as a diameter (the usual setting).
+    #[serde(default = "yes")]
+    pub x_diameter_mode: bool,
+}
+
+impl Default for TurningDef {
+    fn default() -> Self {
+        TurningDef {
+            spindle_axis: default_spindle_axis(),
+            chuck_z: None,
+            max_rpm: default_turning_rpm(),
+            has_css: true,
+            has_live_tooling: false,
+            has_sub_spindle: false,
+            x_diameter_mode: true,
+        }
+    }
+}
+
+/// How a tool sits in a lathe turret: its shank points away from the work
+/// along X (outside turning, cross drilling) or along Z (boring, centre
+/// drilling, face work). Machines with a B axis tilt the head instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolMount {
+    Radial,
+    Axial,
+}
+
+impl ToolMount {
+    pub fn direction(self) -> Vec3 {
+        match self {
+            ToolMount::Radial => Vec3::X,
+            ToolMount::Axial => Vec3::Z,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -200,6 +276,23 @@ impl MachineDef {
                 AxisKind::Rotary => rotary += 1,
             }
         }
+        if self.turning.is_some() && linear == 2 && self.axis_index("Y").is_none() {
+            let like = self
+                .axis_index("X")
+                .map(|i| self.axes[i].clone())
+                .ok_or_else(|| invalid("a lathe needs X and Z axes".into()))?;
+            self.axes.insert(
+                1,
+                AxisDef {
+                    name: "Y".into(),
+                    direction: Vec3::Y,
+                    min: Some(0.0),
+                    max: Some(0.0),
+                    ..like
+                },
+            );
+            linear = 3;
+        }
         if linear != 3 {
             return Err(invalid(format!(
                 "need exactly 3 linear axes, found {linear}"
@@ -225,6 +318,17 @@ impl MachineDef {
         }
         if self.spindle.direction.normalized().is_none() {
             return Err(invalid("spindle direction is zero".into()));
+        }
+        if let Some(t) = &self.turning {
+            if !matches!(t.spindle_axis.to_ascii_uppercase().as_str(), "Z" | "C") {
+                return Err(invalid(format!(
+                    "turning.spindle_axis must be \"Z\" or \"C\", not \"{}\"",
+                    t.spindle_axis
+                )));
+            }
+            if t.max_rpm.is_nan() || t.max_rpm <= 0.0 {
+                return Err(invalid("turning.max_rpm must be positive".into()));
+            }
         }
         for axis in &mut self.axes {
             axis.name = axis.name.to_ascii_uppercase();
@@ -262,6 +366,36 @@ impl MachineDef {
             wcs_origin: origin,
             ..self.clone()
         }
+    }
+
+    /// Chuck face along Z in the WCS, for lathes that give `chuck_z`.
+    pub fn chuck_face_wcs(&self) -> Option<f64> {
+        Some(self.turning.as_ref()?.chuck_z? - self.wcs_origin.z)
+    }
+
+    /// Does a rotary axis on the head (B) orient the tool?
+    pub fn has_head_rotary(&self) -> bool {
+        self.axes
+            .iter()
+            .any(|a| a.is_rotary() && a.chain == Chain::Head)
+    }
+
+    /// Is the Y axis absent or locked at one position?
+    pub fn y_locked(&self) -> bool {
+        self.axis_index("Y").is_none_or(|i| {
+            let a = &self.axes[i];
+            matches!((a.min, a.max), (Some(lo), Some(hi)) if hi - lo < 1e-6)
+        })
+    }
+
+    /// Copy of a lathe with its turret tool pointing along `mount`. Mills and
+    /// machines that tilt the head are returned unchanged.
+    pub fn with_tool_mount(&self, mount: ToolMount) -> MachineDef {
+        let mut m = self.clone();
+        if m.turning.is_some() && !m.has_head_rotary() {
+            m.spindle.direction = mount.direction();
+        }
+        m
     }
 
     pub fn to_toml(&self) -> String {

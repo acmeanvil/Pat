@@ -358,6 +358,7 @@ fn trochoidal_slot_replays_cleanly() {
     let r = trochoidal_slot(&[[-35.0, 0.0], [35.0, 0.0]], &p);
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     let cl = ClProgram {
+        turning: None,
         name: "slot".into(),
         tool: ClTool {
             number: 1,

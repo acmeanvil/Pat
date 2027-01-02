@@ -16,7 +16,7 @@
 //!   and the response says so.
 //! - **File access stays inside the workspace root** given at construction.
 
-use crate::collision::{Role, SceneDef, World};
+use crate::collision::{BodyDef, Role, SceneDef, Shape, World};
 use crate::fiveaxis::{surface_finish, swarf, SurfaceParams, SwarfParams};
 use crate::geom::Mesh;
 use crate::kinematics::{Kinematics, Pose};
@@ -56,6 +56,8 @@ pub struct Session {
     scene: Option<(SceneDef, Option<PathBuf>)>,
     world: Option<Arc<World>>,
     programs: Vec<Program>,
+    /// Stock left by turning and mill/turn programs (WCS), by program id.
+    stocks: BTreeMap<usize, Mesh>,
     /// Voxel size for stock simulation during verification (mm).
     pub stock_resolution: f64,
 }
@@ -74,23 +76,15 @@ pub fn remedy(code: &str) -> &'static str {
         "missing_feed" => "A feed move has no feed rate. Set F before cutting (every block in G93 mode).",
         "work_offset" => "The program uses a work offset the machine file does not define. Add it to [work_offsets].",
         "tool_length" | "tool_geometry" => "A tool in the program is missing from the setup. Add it with its geometry and gauge length.",
+        "spindle" => "The spindle state does not suit the cut. Start the work spindle before turning (or the live tool before milling), keep the speed under the machine's limit, and clamp constant surface speed with G50.",
+        "tool_mount" => "The tool does not stand in the turret the way the program expects. Set the tool's mount (radial or axial) in the setup, or turn the B axis.",
         "unsupported" | "unknown_gcode" | "canned_cycle" => "The program uses codes the simulator does not model, so check that part by other means.",
         _ => "See the issue message.",
     }
 }
 
 fn dialect_from(s: Option<&str>) -> Result<Option<Dialect>> {
-    match s {
-        None => Ok(None),
-        Some("linuxcnc-joint") => Ok(Some(Dialect::LinuxcncJoint)),
-        Some("fanuc-tcp") => Ok(Some(Dialect::FanucTcp)),
-        Some("haas-ngc") => Ok(Some(Dialect::HaasNgc)),
-        Some("grbl") => Ok(Some(Dialect::Grbl)),
-        Some("siemens-840d") => Ok(Some(Dialect::Siemens840d)),
-        Some(other) => Err(format!(
-            "unknown dialect '{other}' (use linuxcnc-joint, fanuc-tcp, haas-ngc, grbl, or siemens-840d)"
-        )),
-    }
+    s.map(str::parse).transpose()
 }
 
 fn from_json<T: for<'de> Deserialize<'de> + Default>(v: Option<&Value>) -> Result<T> {
@@ -110,6 +104,7 @@ impl Session {
             scene: None,
             world: None,
             programs: Vec::new(),
+            stocks: BTreeMap::new(),
             stock_resolution: 0.5,
         }
     }
@@ -229,6 +224,8 @@ impl Session {
                     "continuous": a.is_continuous(),
                 })).collect::<Vec<_>>(),
                 "rotary_axes": m.rotary_count(),
+                "turning": m.turning,
+                "chuck_z_wcs": m.chuck_face_wcs(),
                 "has_table_rotary_axis": RotaryFrame::from_machine(m).is_some(),
                 "machine_bodies": m.components.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
             })
@@ -237,7 +234,7 @@ impl Session {
             json!({
                 "tools": s.tools.iter().map(|t| json!({
                     "number": t.number, "name": t.name, "gauge_length": t.gauge_length,
-                    "segments": t.segments,
+                    "segments": t.segments, "turning": t.turning, "mount": t.mount,
                 })).collect::<Vec<_>>(),
                 "bodies": s.bodies.iter().map(|b| json!({"name": b.name, "role": b.role})).collect::<Vec<_>>(),
             })
@@ -395,6 +392,13 @@ impl Session {
     fn default_dialect(&self) -> Dialect {
         // Tool-centre-point output for 5-axis heads/tables, joint space
         // otherwise (LinuxCNC-style 4th axes).
+        if let Some((m, _)) = self.machine.as_ref().filter(|(m, _)| m.turning.is_some()) {
+            return if m.has_head_rotary() {
+                Dialect::MazakMillturn
+            } else {
+                Dialect::FanucLathe
+            };
+        }
         match self.machine.as_ref().map(|(m, _)| m.rotary_count()) {
             Some(2) => Dialect::FanucTcp,
             _ => Dialect::LinuxcncJoint,
@@ -410,6 +414,7 @@ impl Session {
         moves: Vec<crate::post::ClMove>,
     ) -> ClProgram {
         ClProgram {
+            turning: None,
             name,
             tool: ClTool {
                 number: tool,
@@ -658,6 +663,105 @@ impl Session {
         self.add_program("trochoidal-slot", cl, d, summary)
     }
 
+    /// Spun (revolved) profile of the part, a mesh or explicit points.
+    pub fn spun_profile(&self, params: &Value) -> Result<Value> {
+        let m = self.machine.as_ref().map(|(m, _)| m);
+        crate::turning::profile_op(m, self.world.as_deref(), params)
+    }
+
+    /// Run `f` with the setup's stock replaced by what an earlier program
+    /// left, so operations follow on from each other.
+    fn with_stock<T>(
+        &mut self,
+        from: Option<usize>,
+        f: impl FnOnce(&mut Session) -> Result<T>,
+    ) -> Result<T> {
+        let Some(id) = from else { return f(self) };
+        let mesh = self.stocks.get(&id).ok_or_else(|| {
+            format!("program {id} has no stored stock (only turning and mill/turn programs do)")
+        })?;
+        let body = BodyDef {
+            name: "stock".into(),
+            role: Role::Stock,
+            attach: None,
+            wcs: None,
+            shape: Shape::Mesh {
+                vertices: mesh.vertices.clone(),
+                indices: mesh.triangles.clone(),
+            },
+            collide: true,
+        };
+        let scene = self.scene.clone();
+        let world = self.world.clone();
+        if let Some((s, _)) = self.scene.as_mut() {
+            s.bodies.retain(|b| b.role != Role::Stock);
+            s.bodies.push(body);
+        }
+        let r = self.rebuild_world().and_then(|()| f(self));
+        self.scene = scene;
+        self.world = world;
+        r
+    }
+
+    fn keep_stock(&mut self, r: &Value, stock: Option<Mesh>) {
+        if let (Some(id), Some(m)) = (r["program_id"].as_u64(), stock) {
+            self.stocks.insert(id as usize, m);
+        }
+    }
+
+    /// Lathe operations: turn_face, turn_rough, turn_finish, turn_groove,
+    /// turn_thread and turn_drill. `stock_from` continues from the stock an
+    /// earlier program left.
+    pub fn turning_op(
+        &mut self,
+        op: &str,
+        tool: u32,
+        params: Option<&Value>,
+        stock_from: Option<usize>,
+        dialect: Option<&str>,
+    ) -> Result<Value> {
+        let d = dialect_from(dialect)?.unwrap_or(self.default_dialect());
+        let mut p = params
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or(json!({}));
+        p["return_stock_mesh"] = json!(true);
+        self.with_stock(stock_from, |s| {
+            let w = s.world()?;
+            let r = crate::turning::run_op(op, s.machine()?, &w, tool, &p)?;
+            let mut summary = r.summary;
+            summary["stock_profile"] = json!(r.stock_profile);
+            let out = s.add_program(&op.replace('_', "-"), r.cl, d, summary)?;
+            s.keep_stock(&out, r.stock_mesh);
+            Ok(out)
+        })
+    }
+
+    /// Live-tool operations on lathes and mill/turn centres (see
+    /// [`crate::millturn::MODES`]).
+    pub fn millturn_op(
+        &mut self,
+        mode: &str,
+        tool: u32,
+        params: Option<&Value>,
+        stock_from: Option<usize>,
+        dialect: Option<&str>,
+    ) -> Result<Value> {
+        let d = dialect_from(dialect)?.unwrap_or(self.default_dialect());
+        let mut p = params
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or(json!({}));
+        p["return_stock_mesh"] = json!(true);
+        self.with_stock(stock_from, |s| {
+            let w = s.world()?;
+            let r = crate::millturn::millturn_op(s.machine()?, &w, tool, mode, &p)?;
+            let out = s.add_program(&mode.replace('_', "-"), r.cl, d, r.summary)?;
+            s.keep_stock(&out, r.stock_mesh);
+            Ok(out)
+        })
+    }
+
     /// Smallest tilt from `axis` that reaches `tip` without collision.
     pub fn tilt(&self, tool: u32, tip: Vec3, axis: Vec3, options: Option<&Value>) -> Result<Value> {
         let (kin, _, _) = self.tool_kin(tool)?;
@@ -787,6 +891,7 @@ mod tests {
             name: "bad".into(),
             kind: "test".into(),
             cl: ClProgram {
+                turning: None,
                 name: "bad".into(),
                 tool: ClTool {
                     number: 1,
@@ -808,6 +913,56 @@ mod tests {
             .save_program(99, "target/should-not-exist.ngc", false)
             .unwrap_err();
         assert!(e.contains("failed verification"), "{e}");
+    }
+
+    #[test]
+    fn turning_programs_chain_through_their_stock() {
+        let mut s = Session::new(repo());
+        s.load_machine(Some("machines/lathe-live-c-xz.toml"), None)
+            .unwrap();
+        s.load_scene(Some("examples/lathe-shaft-setup.toml"), None)
+            .unwrap();
+        let prof = s.spun_profile(&Value::Null).unwrap();
+        assert_eq!(prof["chuck_z_mm"], -100.0);
+        let mut from = None;
+        for (op, tool, p) in [
+            ("turn_face", 1, json!({})),
+            ("turn_rough", 1, json!({"stepdown": 2.5})),
+            ("turn_finish", 2, json!({})),
+            ("turn_thread", 5, json!({"pitch": 1.5, "z_end": -20.0})),
+            ("turn_drill", 6, json!({})),
+        ] {
+            if op == "turn_drill" {
+                // The model has no bore, so drilling it is a gouge: the
+                // program is kept but marked as not verified.
+                let r = s
+                    .turning_op(op, tool, Some(&json!({"depth": 15.0})), from, None)
+                    .unwrap();
+                assert_eq!(r["verified"], false);
+                assert!(r["verification"]["remedies"]["gouge"].is_string());
+                let id = r["program_id"].as_u64().unwrap() as usize;
+                assert!(s.save_program(id, "target/no.nc", false).is_err());
+                continue;
+            }
+            let r = s.turning_op(op, tool, Some(&p), from, None).unwrap();
+            assert_eq!(r["verified"], true, "{op}: {r:#}");
+            from = r["program_id"].as_u64().map(|i| i as usize);
+        }
+        assert_eq!(s.programs[0].dialect, Dialect::FanucLathe);
+        // The setup itself is unchanged, and mills have no stored stock.
+        assert_eq!(s.scene.as_ref().unwrap().0.bodies.len(), 3);
+        assert!(s.turning_op("turn_face", 1, None, Some(99), None).is_err());
+        let r = s
+            .millturn_op(
+                "radial_slot",
+                11,
+                Some(&json!({"radius": 20.0, "z_start": -40.0, "z_end": -50.0, "depth": 3.0})),
+                from,
+                None,
+            )
+            .unwrap();
+        // Cut into a part model without the slot: reported, not hidden.
+        assert!(r["verification"]["issue_counts"]["gouge"].is_u64());
     }
 
     #[test]

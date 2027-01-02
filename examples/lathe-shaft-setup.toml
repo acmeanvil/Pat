@@ -1,0 +1,62 @@
+# Stepped shaft turned from 45 mm bar. WCS: Z along the spindle with zero at
+# the finished front face, X = Y = 0 on the centreline. Use with
+# machines/lathe-2axis-zx.toml, or machines/lathe-live-c-xz.toml for the
+# live tool T11.
+
+[[tools]]
+number = 1
+name = "CNMG 120408 rougher"
+gauge_length = 40.0
+turning = { iso_code = "CNMG 120408", hand = "R" }
+
+[[tools]]
+number = 2
+name = "VBMT 160404 finisher"
+gauge_length = 40.0
+turning = { iso_code = "VBMT 160404", hand = "R" }
+
+[[tools]]
+number = 4
+name = "3 mm parting blade"
+gauge_length = 40.0
+turning = { shape = "groove", groove_width_mm = 3.0, nose_radius = 0.2, max_groove_depth_mm = 25.0 }
+
+[[tools]]
+number = 5
+name = "60 degree threading tool, 1.5 mm pitch"
+gauge_length = 40.0
+turning = { shape = "thread", thread_pitch_mm = 1.5 }
+
+[[tools]]
+number = 6
+name = "10 mm drill"
+gauge_length = 70.0
+segments = [
+  { kind = "cutter", length = 45.0, diameter = 10.0 },
+  { kind = "holder", length = 25.0, diameter = 30.0 },
+]
+
+[[tools]]
+number = 11
+name = "6 mm end mill (live)"
+gauge_length = 60.0
+segments = [
+  { kind = "cutter", length = 20.0, diameter = 6.0 },
+  { kind = "shank", length = 15.0, diameter = 6.0 },
+  { kind = "holder", length = 25.0, diameter = 25.0 },
+]
+
+[[bodies]]
+name = "shaft, 40 mm end"
+role = "part"
+shape = { type = "cylinder", base = [0.0, 0.0, -60.0], axis = [0.0, 0.0, 1.0], radius = 20.0, height = 30.0 }
+
+[[bodies]]
+name = "shaft, 24 mm end"
+role = "part"
+shape = { type = "cylinder", base = [0.0, 0.0, -30.0], axis = [0.0, 0.0, 1.0], radius = 12.0, height = 30.0 }
+
+[[bodies]]
+name = "bar"
+role = "stock"
+shape = { type = "cylinder", base = [0.0, 0.0, -100.0], axis = [0.0, 0.0, 1.0], radius = 22.5, height = 101.0 }

@@ -17,6 +17,12 @@
 //! Subroutines are expanded first ([`crate::subs`]); canned cycles, work
 //! offsets and tilted planes are executed as the control would.
 //!
+//! On lathes (machines with a `[turning]` section) work turned by the main
+//! spindle is checked as a body of revolution: insert, holder, part, chuck
+//! and stock are compared in the ZX plane, where the work sweeps its full
+//! revolution. What turning removes is carried over to the voxel stock, so
+//! live-tool moves later in the program meet the turned shape.
+//!
 //! It also estimates cycle time (acceleration-aware when the machine file has
 //! `max_accel` for every axis, see [`crate::planner`]) and records axis travel
 //! ranges. The output is plain serialisable data so a UI or an AI agent can
@@ -27,14 +33,16 @@ use crate::gcode::parse_program;
 use crate::geom::{Aabb, Bvh};
 use crate::interp::{
     interpret, ArcCenter, Coords, Cycle, Event, Feed, InterpOptions, Motion, MotionKind, Plane,
-    Severity, TiltedPlane,
+    Severity, Spindle, SpindleMode, ThreadCycle, TiltedPlane,
 };
 use crate::kinematics::Link;
 use crate::kinematics::{KinError, Kinematics, Pose};
-use crate::machine::MachineDef;
+use crate::machine::{MachineDef, ToolMount};
 use crate::math::{Mat3, Vec3};
 use crate::planner::{plan_time, PlanSeg};
-use crate::stock::Voxels;
+use crate::post::{css_rpm, ThreadSpec};
+use crate::spun::{spun_profile, TurnStock2D, SLICE};
+use crate::stock::{CutterShape, Voxels};
 use crate::subs::expand;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -218,7 +226,11 @@ pub fn machine_trace(
     let raw = rep.trace.unwrap_or_default();
     let cap = max_frames.max(2);
     let stride = (raw.len() / cap).max(1);
-    let kin = Kinematics::new(def.clone(), opts.tool_length.unwrap_or(def.default_tool_length)).ok();
+    let kin = Kinematics::new(
+        def.clone(),
+        opts.tool_length.unwrap_or(def.default_tool_length),
+    )
+    .ok();
     let table_link = kin
         .as_ref()
         .and_then(|k| k.link("table"))
@@ -239,7 +251,11 @@ pub fn machine_trace(
                 [h_iso.t.x, h_iso.t.y, h_iso.t.z],
             )
         } else {
-            ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [tp.tip.x, tp.tip.y, tp.tip.z])
+            (
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [tp.tip.x, tp.tip.y, tp.tip.z],
+            )
         };
         frames.push(MachineTraceFrame {
             line: tp.line,
@@ -295,6 +311,7 @@ pub fn simulate(def: &MachineDef, program: &str, opts: &SimOptions) -> Report {
             let names: Vec<String> = def.axes.iter().map(|a| a.name.clone()).collect();
             let iopts = InterpOptions {
                 dwell_p_milliseconds: opts.dwell_p_milliseconds,
+                lathe: def.turning.as_ref().map(|t| t.x_diameter_mode),
             };
             for ev in interpret(&blocks, &names, &iopts) {
                 sim.event(ev);
@@ -334,6 +351,22 @@ struct Sim<'a> {
     last_tip: Option<Vec3>,
     /// Cutter pose (table frame) at the previous stock sample.
     last_pose: Option<Pose>,
+    lathe: Option<Lathe>,
+}
+
+/// State for work turned by the main spindle.
+#[derive(Default)]
+struct Lathe {
+    spindle: Spindle,
+    /// Mount announced by the program for its tool.
+    mount: Option<ToolMount>,
+    /// Revolved bodies other than stock: name, role, material.
+    bodies: Vec<(String, Role, TurnStock2D)>,
+    stock: Option<TurnStock2D>,
+    /// Lead of the thread the previous move cut: the tool leaves through it.
+    thread: Option<f64>,
+    /// The voxel stock changed since `stock` last matched it.
+    milled: bool,
 }
 
 /// Rotation of a G68.2 frame: intrinsic Z-X-Z Euler angles.
@@ -383,8 +416,10 @@ impl<'a> Sim<'a> {
             since_rub_check: f64::INFINITY,
             last_tip: None,
             last_pose: None,
+            lathe: def.turning.as_ref().map(|_| Lathe::default()),
         };
         s.init_stock();
+        s.init_lathe();
         s.rebuild_kinematics(0);
         s
     }
@@ -414,7 +449,28 @@ impl<'a> Sim<'a> {
                 self.def.wcs_origin
             }
         };
-        match Kinematics::new(self.def.with_wcs(origin), self.tool_length) {
+        let mut def = self.def.with_wcs(origin);
+        if let Some(l) = &self.lathe {
+            let fixed = self
+                .opts
+                .world
+                .as_ref()
+                .zip(self.tool)
+                .and_then(|(w, t)| w.tool(t)?.def.fixed_mount());
+            if let (Some(a), Some(b), false) = (fixed, l.mount, def.has_head_rotary()) {
+                if a != b && self.tool.is_some() {
+                    self.issue(
+                        line,
+                        Severity::Error,
+                        "tool_mount",
+                        format!("the program expects its tool mounted {b:?}, but the setup has it {a:?}"),
+                    );
+                }
+            }
+            let l = self.lathe.as_ref().and_then(|l| l.mount);
+            def = def.with_tool_mount(fixed.or(l).unwrap_or(ToolMount::Axial));
+        }
+        match Kinematics::new(def, self.tool_length) {
             Ok(k) => self.kin = Some(k),
             Err(e) => self.issue(line, Severity::Error, "kinematics", e.to_string()),
         }
@@ -533,6 +589,13 @@ impl<'a> Sim<'a> {
                 self.select_wcs(m.line, &m.wcs.clone());
                 self.motion(m);
             }
+            Event::Mount { mount, .. } => {
+                if let Some(l) = self.lathe.as_mut() {
+                    l.mount = Some(mount);
+                }
+            }
+            Event::Spindle { line, spindle } => self.spindle(line, spindle),
+            Event::Thread(c) => self.thread_cycle(c),
             Event::Cycle(c) => {
                 self.select_wcs(c.line, &c.wcs.clone());
                 self.cycle(c);
@@ -578,6 +641,25 @@ impl<'a> Sim<'a> {
         match mode {
             Coords::Machine => q.to_vec(),
             Coords::Program => kin.to_program(q),
+            Coords::Lathe | Coords::Polar => {
+                let polar = mode == Coords::Polar;
+                let tip = if polar {
+                    kin.forward(q).tip
+                } else {
+                    kin.lathe_tip(q)
+                };
+                let mut m = q.to_vec();
+                for (k, &i) in kin.linear_axes().iter().enumerate() {
+                    m[i] = tcp_component(&self.def.axes[i].name, tip, k);
+                }
+                if let (true, Some(c)) = (polar, kin.work_spindle_axis()) {
+                    m[c] = tip.y;
+                    if let Some(y) = self.def.axis_index("Y") {
+                        m[y] = 0.0;
+                    }
+                }
+                m
+            }
             Coords::Tcp | Coords::Tilted(_) => {
                 let mut tip = kin.forward(q).tip;
                 if let Coords::Tilted(p) = mode {
@@ -602,21 +684,48 @@ impl<'a> Sim<'a> {
         match mode {
             Coords::Machine => Ok(m.to_vec()),
             Coords::Program => Ok(kin.to_machine(m)),
-            Coords::Tcp | Coords::Tilted(_) => {
-                let mut tip = Vec3::ZERO;
-                for &i in &kin.linear_axes() {
-                    match self.def.axes[i].name.as_str() {
-                        "X" => tip.x = m[i],
-                        "Y" => tip.y = m[i],
-                        _ => tip.z = m[i],
-                    }
+            Coords::Lathe => {
+                let c = kin.work_spindle_axis();
+                let mut at0 = m.to_vec();
+                if let Some(c) = c {
+                    at0[c] = 0.0;
                 }
+                let mut q = kin
+                    .solve_linear(&at0, self.tip_words(kin, m))
+                    .ok_or(KinError::LinearSingular)?;
+                if let Some(c) = c {
+                    q[c] = m[c];
+                }
+                Ok(q)
+            }
+            Coords::Polar => {
+                let mut tip = self.tip_words(kin, m);
+                if let Some(c) = kin.work_spindle_axis() {
+                    tip.y = m[c];
+                }
+                let axis = kin.forward(&self.q).axis;
+                Ok(kin.inverse_turn(&Pose { tip, axis }, Some(&self.q))?.joints)
+            }
+            Coords::Tcp | Coords::Tilted(_) => {
+                let mut tip = self.tip_words(kin, m);
                 if let Coords::Tilted(p) = mode {
                     tip = tilt_rotation(&p).mul_vec(tip) + p.origin;
                 }
                 kin.solve_linear(m, tip).ok_or(KinError::LinearSingular)
             }
         }
+    }
+
+    fn tip_words(&self, kin: &Kinematics, m: &[f64]) -> Vec3 {
+        let mut tip = Vec3::ZERO;
+        for &i in &kin.linear_axes() {
+            match self.def.axes[i].name.as_str() {
+                "X" => tip.x = m[i],
+                "Y" => tip.y = m[i],
+                _ => tip.z = m[i],
+            }
+        }
+        tip
     }
 
     fn motion(&mut self, m: Motion) {
@@ -854,6 +963,12 @@ impl<'a> Sim<'a> {
 
         let tip_a = kin.forward(&qa).tip;
         let tip_b = kin.forward(&qb).tip;
+        let turning = self.is_turning();
+        if turning {
+            self.turn_step(kin, m, rapid, &qa, &qb);
+        } else if self.lathe.is_some() && !rapid {
+            self.check_live(line);
+        }
         let mut max_dev: f64 = 0.0;
         let mut min_sing = f64::INFINITY;
         let mut tip_len = 0.0;
@@ -866,7 +981,7 @@ impl<'a> Sim<'a> {
                 qb.clone()
             } else {
                 match m.coords {
-                    Coords::Tcp => {
+                    Coords::Tcp | Coords::Polar => {
                         let mt: Vec<f64> = a.iter().zip(b).map(|(x, y)| x + (y - x) * t).collect();
                         match self.mode_to_joints(kin, m.coords, &mt) {
                             Ok(q) => q,
@@ -880,14 +995,18 @@ impl<'a> Sim<'a> {
                 }
             };
             self.check_limits(line, &q);
-            self.check_collisions(kin, line, rapid, &q);
-            self.stock_step(kin, line, rapid, &q);
+            if turning {
+                self.check_standing(kin, line, &q);
+            } else {
+                self.check_collisions(kin, line, rapid, &q);
+                self.stock_step(kin, line, rapid, &q);
+            }
             samples.push(q.clone());
             let pose = kin.forward(&q);
             if let Some(s) = kin.singularity_angle_deg(pose.axis) {
                 min_sing = min_sing.min(s);
             }
-            if m.coords != Coords::Tcp {
+            if !matches!(m.coords, Coords::Tcp | Coords::Polar) {
                 max_dev = max_dev.max(point_segment_distance(pose.tip, tip_a, tip_b));
             }
             tip_len += pose.tip.distance(prev_tip);
@@ -964,7 +1083,13 @@ impl<'a> Sim<'a> {
                         .map(|&i| (b[i] - a[i]).powi(2))
                         .sum::<f64>()
                         .sqrt();
-                    let dist = if lin > 1e-9 {
+                    let turn: f64 = rot.iter().map(|&i| (qb[i] - qa[i]).powi(2)).sum();
+                    let dist = if m.coords == Coords::Lathe {
+                        // Lathe controls count degrees like millimetres.
+                        (lin * lin + turn).sqrt()
+                    } else if m.coords == Coords::Polar {
+                        tip_len
+                    } else if lin > 1e-9 {
                         lin
                     } else {
                         rot.iter()
@@ -973,6 +1098,19 @@ impl<'a> Sim<'a> {
                             .sqrt()
                     };
                     dist / f
+                }
+                Feed::PerRev(f) | Feed::Sync(f) if f > 0.0 => {
+                    // The speed follows the radius under constant surface
+                    // speed, so add the move up in pieces.
+                    const N: usize = 16;
+                    let (a, b) = (kin.lathe_tip(&qa), kin.lathe_tip(&qb));
+                    let piece = a.distance(b) / N as f64;
+                    (0..N)
+                        .map(|i| {
+                            let p = a.lerp(b, (i as f64 + 0.5) / N as f64);
+                            piece / (f * self.rpm_at(p.x).max(1.0))
+                        })
+                        .sum()
                 }
                 _ => 0.0,
             };
@@ -1084,8 +1222,23 @@ impl<'a> Sim<'a> {
         };
         let from = self.last_pose.unwrap_or(cur);
         self.last_pose = Some(cur);
+        // Form tools are swept section by section.
+        let mut pieces = asm.form_sections();
+        if pieces.is_empty() {
+            pieces.push((0.0, shape));
+        }
+        let pieces: Vec<(Pose, Pose, CutterShape)> = pieces
+            .into_iter()
+            .map(|(z, s)| {
+                let up = |p: &Pose| Pose {
+                    tip: p.tip + p.axis * z,
+                    axis: p.axis,
+                };
+                (up(&from), up(&cur), s)
+            })
+            .collect();
         if let Some(core) = &self.part_core {
-            if let Some(at) = core.sweep_hits(&from, &cur, &shape) {
+            if let Some(at) = pieces.iter().find_map(|(a, b, s)| core.sweep_hits(a, b, s)) {
                 let at = at - kin.machine().wcs_origin;
                 let msg = format!(
                     "{tag} cutter cuts into the part near X{:.2} Y{:.2} Z{:.2}",
@@ -1097,6 +1250,9 @@ impl<'a> Sim<'a> {
         let Some(mut stock) = self.stock.take() else {
             return;
         };
+        if let Some(l) = self.lathe.as_mut() {
+            l.milled = true;
+        }
         let bounds = stock.bounds();
         // Rubbing is checked at the collision step, not every removal sample.
         let tip = frame.t;
@@ -1123,8 +1279,13 @@ impl<'a> Sim<'a> {
             }
         }
         if rapid {
-            if stock.sweep_hits(&from, &cur, &shape).is_some() {
-                stock.sweep(&from, &cur, &shape);
+            if pieces
+                .iter()
+                .any(|(a, b, s)| stock.sweep_hits(a, b, s).is_some())
+            {
+                for (a, b, s) in &pieces {
+                    stock.sweep(a, b, s);
+                }
                 self.issue(
                     line,
                     Severity::Error,
@@ -1133,7 +1294,9 @@ impl<'a> Sim<'a> {
                 );
             }
         } else {
-            stock.sweep(&from, &cur, &shape);
+            for (a, b, s) in &pieces {
+                stock.sweep(a, b, s);
+            }
         }
         self.stock = Some(stock);
     }
@@ -1165,6 +1328,393 @@ impl<'a> Sim<'a> {
         }
     }
 
+    fn init_lathe(&mut self) {
+        let (Some(world), true) = (self.opts.world.clone(), self.lathe.is_some()) else {
+            return;
+        };
+        let origin = self.work_offset("G54").unwrap_or(self.def.wcs_origin);
+        let mut bodies = Vec::new();
+        let mut stock_meshes = Vec::new();
+        for (name, role, mesh) in world.spinning_bodies(origin) {
+            if role == Role::Stock {
+                stock_meshes.push(mesh);
+                continue;
+            }
+            match spun_profile(&[&mesh]) {
+                Ok(p) => bodies.push((name.to_string(), role, TurnStock2D::new(&p, SLICE))),
+                Err(e) => self.issue_keyed(
+                    0,
+                    Severity::Warning,
+                    "tool_geometry",
+                    name,
+                    format!("body '{name}' is not checked while turning: {e}"),
+                ),
+            }
+        }
+        let mut stock = None;
+        if self.opts.simulate_stock && !stock_meshes.is_empty() {
+            let refs: Vec<_> = stock_meshes.iter().collect();
+            stock = spun_profile(&refs)
+                .ok()
+                .map(|p| TurnStock2D::new(&p, SLICE));
+        }
+        if let Some(l) = self.lathe.as_mut() {
+            l.bodies = bodies;
+            l.stock = stock;
+        }
+    }
+
+    /// The work turns against the current tool.
+    fn is_turning(&self) -> bool {
+        let Some(l) = &self.lathe else { return false };
+        let insert = self
+            .opts
+            .world
+            .as_ref()
+            .zip(self.tool)
+            .and_then(|(w, t)| w.tool(t))
+            .is_some_and(|a| a.insert().is_some());
+        insert || l.spindle.mode == SpindleMode::Turning
+    }
+
+    fn rpm_at(&self, x: f64) -> f64 {
+        let Some(l) = &self.lathe else { return 0.0 };
+        let max = l.spindle.max_rpm.unwrap_or(f64::INFINITY).min(
+            self.def
+                .turning
+                .as_ref()
+                .map_or(f64::INFINITY, |t| t.max_rpm),
+        );
+        match (l.spindle.css, l.spindle.rpm) {
+            (Some(v), _) => css_rpm(v, x).min(max),
+            (None, Some(s)) => s,
+            _ => 0.0,
+        }
+    }
+
+    fn spindle(&mut self, line: usize, s: Spindle) {
+        let max = self
+            .def
+            .turning
+            .as_ref()
+            .map_or(f64::INFINITY, |t| t.max_rpm);
+        if s.mode == SpindleMode::Turning {
+            if s.css.is_some() && s.max_rpm.is_none() {
+                self.issue_keyed(
+                    line,
+                    Severity::Warning,
+                    "spindle",
+                    "css_clamp",
+                    format!("constant surface speed without a G50 limit runs up to the machine's {max:.0} rpm near the centre"),
+                );
+            }
+            if let Some(n) = s.rpm.or(s.max_rpm).filter(|&n| n > max + 0.5) {
+                self.issue(
+                    line,
+                    Severity::Error,
+                    "spindle",
+                    format!("{n:.0} rpm is above the work spindle's limit of {max:.0} rpm"),
+                );
+            }
+        }
+        let was = self.lathe.as_ref().map(|l| l.spindle.mode);
+        if was != Some(s.mode) {
+            self.last_pose = None;
+            self.last_tip = None;
+            if s.mode == SpindleMode::Live {
+                self.sync_stock();
+            }
+        }
+        if let Some(l) = self.lathe.as_mut() {
+            l.spindle = s;
+        }
+    }
+
+    /// Carry turned material over to the voxel stock.
+    fn sync_stock(&mut self) {
+        let axis = self.work_offset("G54").unwrap_or(self.def.wcs_origin);
+        if let (Some(v), Some(s)) = (
+            self.stock.as_mut(),
+            self.lathe.as_mut().and_then(|l| l.stock.as_mut()),
+        ) {
+            if s.has_cut() {
+                v.revolve_remove(axis, s.take_cut());
+            }
+        }
+    }
+
+    /// A live tool cannot cut with its spindle stopped.
+    fn check_live(&mut self, line: usize) {
+        let off = self
+            .lathe
+            .as_ref()
+            .is_some_and(|l| l.spindle.mode == SpindleMode::Off);
+        if off {
+            self.issue_keyed(
+                0,
+                Severity::Error,
+                "spindle",
+                "spindle_off",
+                format!("line {line} cuts with neither the work spindle nor a live tool running"),
+            );
+        }
+    }
+
+    /// Bodies that stand still while the work turns (tailstock, covers), and
+    /// the turret against everything.
+    fn check_standing(&mut self, kin: &Kinematics, line: usize, q: &[f64]) {
+        let Some(world) = self.opts.world.clone() else {
+            return;
+        };
+        for c in world.check_spinning(kin, q, self.tool) {
+            let tip = kin.forward(q).tip;
+            let msg = format!(
+                "{} hits {} (tip at X{:.3} Y{:.3} Z{:.3})",
+                c.a, c.b, tip.x, tip.y, tip.z
+            );
+            let key = format!("collision:{}:{}", c.a, c.b);
+            let pos = Some([tip.x, tip.y, tip.z]);
+            self.issue_keyed_at(line, Severity::Error, "collision", &key, msg, pos);
+        }
+    }
+
+    /// One straight move with the work turning: cut, and check insert and
+    /// holder against the revolved part, chuck and stock. The swept outlines
+    /// are exact, so the move needs no sampling.
+    fn turn_step(&mut self, kin: &Kinematics, m: &Motion, rapid: bool, qa: &[f64], qb: &[f64]) {
+        let line = m.line;
+        let (a, b) = (kin.lathe_tip(qa), kin.lathe_tip(qb));
+        let Some(mut l) = self.lathe.take() else {
+            return;
+        };
+        if !rapid && l.spindle.mode != SpindleMode::Turning {
+            self.issue_keyed(
+                0,
+                Severity::Error,
+                "spindle",
+                "spindle_off",
+                format!("line {line} feeds a turning tool while the work spindle is not turning"),
+            );
+        }
+        let world = self.opts.world.clone();
+        let asm = world.as_ref().zip(self.tool).and_then(|(w, t)| w.tool(t));
+        let Some(asm) = asm else {
+            self.lathe = Some(l);
+            return;
+        };
+        let tag = format!("T{}", asm.def.number);
+        if !rapid && (a.y.abs() > 0.01 || b.y.abs() > 0.01) {
+            self.issue(
+                line,
+                Severity::Warning,
+                "tool_mount",
+                "turning off the spindle's centre height (Y is not 0)".into(),
+            );
+        }
+        // Does the tool point the way its outline assumes?
+        let want = asm
+            .def
+            .fixed_mount()
+            .unwrap_or(ToolMount::Axial)
+            .direction();
+        let mut at0 = qb.to_vec();
+        if let Some(c) = kin.work_spindle_axis() {
+            at0[c] = 0.0;
+        }
+        if !rapid && kin.forward(&at0).axis.angle_to(want).to_degrees() > 0.5 {
+            self.issue(
+                line,
+                Severity::Error,
+                "tool_mount",
+                format!(
+                    "{tag} is not pointing along {} for turning",
+                    if want == Vec3::X { "X" } else { "Z" }
+                ),
+            );
+        }
+        let (cut, rest) = match asm.insert() {
+            Some(i) => (
+                vec![i.outline_zx(&i.cut)],
+                i.holder.iter().map(|o| i.outline_zx(o)).collect(),
+            ),
+            None => asm.centre_outlines(),
+        };
+        let (pa, pb) = ([a.z, a.x], [b.z, b.x]);
+        let sweep = |o: &Vec<[f64; 2]>| crate::insert::swept(o, pa, pb);
+        let cut: Vec<_> = cut.iter().map(sweep).collect();
+        let rest: Vec<_> = rest.iter().map(sweep).collect();
+        let first =
+            |s: &TurnStock2D, os: &[Vec<[f64; 2]>], tol: f64| os.iter().find_map(|o| s.hit(o, tol));
+
+        // The model has no thread, so a thread may cut into it.
+        let thread = match m.feed {
+            Feed::Sync(lead) if !rapid => Some(lead),
+            _ => None,
+        };
+        let leaving = l.thread.take();
+        l.thread = thread;
+        for (name, role, body) in &l.bodies {
+            let part = *role == Role::Part;
+            let tol = match thread.or(leaving) {
+                Some(lead) if part => 0.9 * lead,
+                _ if part => self.opts.gouge_tolerance,
+                _ => 0.05,
+            };
+            if let Some(h) = first(body, &cut, tol) {
+                let pos = Some([h.x, 0.0, h.z]);
+                let at = format!("near X{:.3} Z{:.3}", h.x, h.z);
+                let (code, msg) = match (part, rapid) {
+                    (true, true) => (
+                        "rapid_into_part",
+                        format!("rapid move with the {tag} cutter inside {name} ({at})"),
+                    ),
+                    (true, false) => (
+                        "gouge",
+                        format!("{tag} cutter cuts {:.2} mm into {name} {at}", h.depth),
+                    ),
+                    _ => ("collision", format!("{tag} cutter hits {name} ({at})")),
+                };
+                let key = format!("{code}:{name}");
+                self.issue_keyed_at(line, Severity::Error, code, &key, msg, pos);
+            }
+            if let Some(h) = first(body, &rest, 0.05) {
+                let pos = Some([h.x, 0.0, h.z]);
+                let msg = format!("{tag} holder hits {name} (near X{:.3} Z{:.3})", h.x, h.z);
+                let key = format!("collision:{tag} holder:{name}");
+                self.issue_keyed_at(line, Severity::Error, "collision", &key, msg, pos);
+            }
+        }
+
+        if let Some(s) = l.stock.as_mut() {
+            if std::mem::take(&mut l.milled) {
+                if let Some(v) = &self.stock {
+                    s.shrink_to(v, kin.machine().wcs_origin);
+                }
+            }
+            if rapid {
+                if let Some(h) = first(s, &cut, 0.03) {
+                    self.issue_keyed_at(
+                        line,
+                        Severity::Error,
+                        "rapid_into_stock",
+                        "rapid_into_stock",
+                        format!(
+                            "rapid move: {tag} cutter enters the stock near X{:.3} Z{:.3}",
+                            h.x, h.z
+                        ),
+                        Some([h.x, 0.0, h.z]),
+                    );
+                }
+            }
+            for o in &cut {
+                s.carve(o);
+            }
+            if let Some(h) = first(s, &rest, 0.05) {
+                self.issue_keyed_at(
+                    line,
+                    Severity::Error,
+                    "holder_rubs_stock",
+                    "holder_rubs_stock",
+                    format!(
+                        "{tag} holder rubs the remaining stock near X{:.3} Z{:.3}",
+                        h.x, h.z
+                    ),
+                    Some([h.x, 0.0, h.z]),
+                );
+            }
+        }
+        self.lathe = Some(l);
+    }
+
+    /// Run a G76 cycle as the control would, pass by pass.
+    fn thread_cycle(&mut self, c: ThreadCycle) {
+        let Some(kin) = self.kin.clone() else { return };
+        let start = kin.lathe_tip(&self.q);
+        let taper = c.taper / (c.z_end - start.z).min(-1e-6);
+        // Where the full-depth thread is at the start Z.
+        let (internal, r_deep) = match (c.peak, c.r_end) {
+            (Some(i), _) => (
+                i > 0.0,
+                start.x + i + if i > 0.0 { c.height } else { -c.height },
+            ),
+            (None, Some(r)) => (r > start.x, r + c.taper),
+            _ => return,
+        };
+        let sign = if internal { -1.0 } else { 1.0 };
+        let mut spec = ThreadSpec {
+            lead: c.lead,
+            internal,
+            r_surface: r_deep + sign * c.height,
+            taper,
+            z_start: start.z,
+            z_end: c.z_end,
+            height: c.height,
+            first_depth: c.first_depth,
+            min_depth: c.min_depth,
+            finish_allowance: c.finish_allowance,
+            finish_passes: c.finish_passes,
+            spring_passes: 0,
+            infeed_deg: c.infeed_deg,
+            profile_deg: 60.0,
+            r_clear: start.x,
+        };
+        // The cycle is called from the first pass, ahead of the last.
+        let back = spec.cycle_z() - spec.z_start;
+        spec.z_start -= back;
+        spec.r_surface += taper * back;
+        if start.z <= c.z_end {
+            self.issue(
+                c.line,
+                Severity::Error,
+                "canned_cycle",
+                "G76 must start in front of the thread's end".into(),
+            );
+            return;
+        }
+        let (xi, zi) = match (self.def.axis_index("X"), self.def.axis_index("Z")) {
+            (Some(x), Some(z)) => (x, z),
+            _ => return,
+        };
+        let n = self.q.len();
+        for p in spec.passes() {
+            for (z, x, feed) in [
+                (p.from[0], spec.r_clear, None),
+                (p.from[0], p.from[1], None),
+                (p.to[0], p.to[1], Some(c.lead)),
+                (p.to[0], spec.r_clear, None),
+            ] {
+                let mut axes = vec![None; n];
+                (axes[xi], axes[zi]) = (Some(x), Some(z));
+                self.motion(Motion {
+                    line: c.line,
+                    kind: if feed.is_some() {
+                        MotionKind::Linear
+                    } else {
+                        MotionKind::Rapid
+                    },
+                    axes,
+                    incremental: false,
+                    coords: Coords::Lathe,
+                    wcs: self.wcs.clone(),
+                    feed: feed.map_or(Feed::Missing, Feed::Sync),
+                    exact_stop: true,
+                });
+            }
+        }
+        let mut axes = vec![None; n];
+        (axes[xi], axes[zi]) = (Some(start.x), Some(start.z));
+        self.motion(Motion {
+            line: c.line,
+            kind: MotionKind::Rapid,
+            axes,
+            incremental: false,
+            coords: Coords::Lathe,
+            wcs: self.wcs.clone(),
+            feed: Feed::Missing,
+            exact_stop: true,
+        });
+    }
+
     fn check_limits(&mut self, line: usize, q: &[f64]) {
         for (i, &v) in q.iter().enumerate() {
             self.lo[i] = self.lo[i].min(v);
@@ -1192,6 +1742,7 @@ impl<'a> Sim<'a> {
     }
 
     fn finish(mut self) -> Report {
+        self.sync_stock();
         if self.dropped > 0 {
             self.issues.push(Issue {
                 line: 0,
@@ -1314,12 +1865,9 @@ fn arc_points(
         }
     }
     let (su, sv, eu, ev) = (start[u], start[v], end[u], end[v]);
-    // G18 is conventionally viewed from +Y, which reverses the sense.
-    let cw = if plane == Plane::XZ {
-        !clockwise
-    } else {
-        clockwise
-    };
+    // (Z, X) is right-handed about +Y, so G2 and G3 in G18 keep their sense
+    // (seen with Z to the right and X up, as on a lathe).
+    let cw = clockwise;
     let (cu, cv) = match center {
         ArcCenter::Offsets(o) => {
             let off = |i: usize| match def.axes[i].name.as_str() {

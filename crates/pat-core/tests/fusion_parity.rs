@@ -87,7 +87,7 @@ fn ops2d_face_contour_pocket_and_drill_cycles() {
 
     let square = vec![[0.0, 0.0], [30.0, 0.0], [30.0, 20.0], [0.0, 20.0]];
     let contour = contour_2d(
-        &[square.clone()],
+        std::slice::from_ref(&square),
         &ContourParams {
             z_top: 0.0,
             z_bottom: -6.0,
@@ -164,6 +164,7 @@ fn all_five_post_dialects_simulate_cleanly() {
     let m5 = load_machine("trunnion-ac.toml");
     let m3 = load_machine("vmc-3axis.toml");
     let cl_5axis = ClProgram {
+        turning: None,
         name: "dialect_test".into(),
         tool: ClTool {
             number: 1,
@@ -231,6 +232,7 @@ fn all_five_post_dialects_simulate_cleanly() {
 
     // GRBL 3-axis test
     let cl_3axis = ClProgram {
+        turning: None,
         name: "grbl_test".into(),
         tool: ClTool {
             number: 1,

@@ -149,12 +149,36 @@ fn cell_slope_deg(g: &Grid2<f64>, i: usize, j: usize) -> f64 {
     if !zc.is_finite() {
         return 90.0;
     }
-    let zl = if i > 0 && g.get(i - 1, j).is_finite() { *g.get(i - 1, j) } else { zc };
-    let zr = if i + 1 < g.nx && g.get(i + 1, j).is_finite() { *g.get(i + 1, j) } else { zc };
-    let zd = if j > 0 && g.get(i, j - 1).is_finite() { *g.get(i, j - 1) } else { zc };
-    let zu = if j + 1 < g.ny && g.get(i, j + 1).is_finite() { *g.get(i, j + 1) } else { zc };
-    let dx = if i > 0 && i + 1 < g.nx { 2.0 * g.res } else { g.res };
-    let dy = if j > 0 && j + 1 < g.ny { 2.0 * g.res } else { g.res };
+    let zl = if i > 0 && g.get(i - 1, j).is_finite() {
+        *g.get(i - 1, j)
+    } else {
+        zc
+    };
+    let zr = if i + 1 < g.nx && g.get(i + 1, j).is_finite() {
+        *g.get(i + 1, j)
+    } else {
+        zc
+    };
+    let zd = if j > 0 && g.get(i, j - 1).is_finite() {
+        *g.get(i, j - 1)
+    } else {
+        zc
+    };
+    let zu = if j + 1 < g.ny && g.get(i, j + 1).is_finite() {
+        *g.get(i, j + 1)
+    } else {
+        zc
+    };
+    let dx = if i > 0 && i + 1 < g.nx {
+        2.0 * g.res
+    } else {
+        g.res
+    };
+    let dy = if j > 0 && j + 1 < g.ny {
+        2.0 * g.res
+    } else {
+        g.res
+    };
     let gx = (zr - zl) / dx;
     let gy = (zu - zd) / dy;
     gx.hypot(gy).atan().to_degrees()
@@ -368,7 +392,14 @@ pub fn finish_3d(
                         }
                     }
                 }
-                emit_polyline_3d(&mut moves, &poly, z_clear, p.feed, p.plunge_feed, &mut cut_len);
+                emit_polyline_3d(
+                    &mut moves,
+                    &poly,
+                    z_clear,
+                    p.feed,
+                    p.plunge_feed,
+                    &mut cut_len,
+                );
             }
             levels.push(bb.min.z);
         }
@@ -394,7 +425,14 @@ pub fn finish_3d(
                 let dth = (step / r.max(stepover * 0.5)).min(0.35);
                 th += dth;
             }
-            emit_polyline_3d(&mut moves, &poly, z_clear, p.feed, p.plunge_feed, &mut cut_len);
+            emit_polyline_3d(
+                &mut moves,
+                &poly,
+                z_clear,
+                p.feed,
+                p.plunge_feed,
+                &mut cut_len,
+            );
             levels.push(bb.min.z);
         }
 
@@ -403,7 +441,9 @@ pub fn finish_3d(
                 [bb.min.x + 2.0, 0.5 * (bb.min.y + bb.max.y)],
                 [bb.max.x - 2.0, 0.5 * (bb.min.y + bb.max.y)],
             ]];
-            let src = project_paths.filter(|s| !s.is_empty()).unwrap_or(&default_paths);
+            let src = project_paths
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&default_paths);
             for path2 in src {
                 let mut poly = Vec::new();
                 for w in path2.windows(2) {
@@ -418,7 +458,14 @@ pub fn finish_3d(
                         }
                     }
                 }
-                emit_polyline_3d(&mut moves, &poly, z_clear, p.feed, p.plunge_feed, &mut cut_len);
+                emit_polyline_3d(
+                    &mut moves,
+                    &poly,
+                    z_clear,
+                    p.feed,
+                    p.plunge_feed,
+                    &mut cut_len,
+                );
             }
             levels.push(bb.min.z);
         }
@@ -464,14 +511,28 @@ pub fn finish_3d(
                             let (x, y) = lim.xy(i, j);
                             run.push(Vec3::new(x, y, z_lvl));
                         } else if run.len() >= 2 {
-                            emit_polyline_3d(&mut moves, &run, z_clear, p.feed, p.plunge_feed, &mut cut_len);
+                            emit_polyline_3d(
+                                &mut moves,
+                                &run,
+                                z_clear,
+                                p.feed,
+                                p.plunge_feed,
+                                &mut cut_len,
+                            );
                             run.clear();
                         } else {
                             run.clear();
                         }
                     }
                     if run.len() >= 2 {
-                        emit_polyline_3d(&mut moves, &run, z_clear, p.feed, p.plunge_feed, &mut cut_len);
+                        emit_polyline_3d(
+                            &mut moves,
+                            &run,
+                            z_clear,
+                            p.feed,
+                            p.plunge_feed,
+                            &mut cut_len,
+                        );
                     }
                     forward = !forward;
                 }
@@ -507,7 +568,14 @@ pub fn finish_3d(
                             Vec3::new(q[0], q[1], zz)
                         })
                         .collect();
-                    emit_polyline_3d(&mut moves, &pts, z_clear, p.feed, p.plunge_feed, &mut cut_len);
+                    emit_polyline_3d(
+                        &mut moves,
+                        &pts,
+                        z_clear,
+                        p.feed,
+                        p.plunge_feed,
+                        &mut cut_len,
+                    );
                 }
             }
         }
@@ -519,7 +587,14 @@ pub fn finish_3d(
                 levels.push(z);
                 for lp in extract_waterline_loops(&lim, z) {
                     let pts: Vec<Vec3> = lp.iter().map(|q| Vec3::new(q[0], q[1], z)).collect();
-                    emit_polyline_3d(&mut moves, &pts, z_clear, p.feed, p.plunge_feed, &mut cut_len);
+                    emit_polyline_3d(
+                        &mut moves,
+                        &pts,
+                        z_clear,
+                        p.feed,
+                        p.plunge_feed,
+                        &mut cut_len,
+                    );
                 }
                 z -= stepdown;
             }
@@ -527,12 +602,21 @@ pub fn finish_3d(
             let mut shallow_mask = lim.like(false);
             for j in 0..lim.ny {
                 for i in 0..lim.nx {
-                    if lim.get(i, j).is_finite() && cell_slope_deg(&h, i, j) < p.slope_threshold_deg {
+                    if lim.get(i, j).is_finite() && cell_slope_deg(&h, i, j) < p.slope_threshold_deg
+                    {
                         shallow_mask.set(i, j, true);
                     }
                 }
             }
-            emit_parallel_passes(&lim, &bb, p, Some(&shallow_mask), z_clear, &mut moves, &mut cut_len);
+            emit_parallel_passes(
+                &lim,
+                &bb,
+                p,
+                Some(&shallow_mask),
+                z_clear,
+                &mut moves,
+                &mut cut_len,
+            );
         }
 
         Finish3dMode::OffsetRough => {
@@ -543,7 +627,8 @@ pub fn finish_3d(
                 levels.push(zl);
                 // Extract offset rings by dilating tool_limit progressively outward
                 let mut extra = 0.0;
-                let max_extra = ((bb.max.x - bb.min.x).max(bb.max.y - bb.min.y) * 0.35).min(stepover * 6.0);
+                let max_extra =
+                    ((bb.max.x - bb.min.x).max(bb.max.y - bb.min.y) * 0.35).min(stepover * 6.0);
                 while extra <= max_extra {
                     let grown = CutterShape {
                         radius: p.cutter.radius + extra,
@@ -553,7 +638,14 @@ pub fn finish_3d(
                     let ring_lim = tool_limit(&h, &grown, p.leave, lim.res * 0.5);
                     for lp in extract_waterline_loops(&ring_lim, zl) {
                         let pts: Vec<Vec3> = lp.iter().map(|q| Vec3::new(q[0], q[1], zl)).collect();
-                        emit_polyline_3d(&mut moves, &pts, z_clear, p.feed, p.plunge_feed, &mut cut_len);
+                        emit_polyline_3d(
+                            &mut moves,
+                            &pts,
+                            z_clear,
+                            p.feed,
+                            p.plunge_feed,
+                            &mut cut_len,
+                        );
                     }
                     extra += stepover;
                 }
@@ -583,7 +675,9 @@ pub fn finish_3d(
                 }
             }
             if rest_count == 0 {
-                warnings.push("no rest corner material detected between reference and active cutter".into());
+                warnings.push(
+                    "no rest corner material detected between reference and active cutter".into(),
+                );
             } else if mode == Finish3dMode::Pencil {
                 // Single-pass valley trace along rows of rest_mask centroids
                 let mut valley_pts = Vec::new();
@@ -604,11 +698,26 @@ pub fn finish_3d(
                         valley_pts.push(Vec3::new(x, y, *lim.get(i, j)));
                     }
                 }
-                emit_polyline_3d(&mut moves, &valley_pts, z_clear, p.feed * 0.8, p.plunge_feed, &mut cut_len);
+                emit_polyline_3d(
+                    &mut moves,
+                    &valley_pts,
+                    z_clear,
+                    p.feed * 0.8,
+                    p.plunge_feed,
+                    &mut cut_len,
+                );
                 levels.push(bb.min.z);
             } else {
                 // Corner multi-pass cleanup across the entire rest_mask
-                emit_parallel_passes(&lim, &bb, p, Some(&rest_mask), z_clear, &mut moves, &mut cut_len);
+                emit_parallel_passes(
+                    &lim,
+                    &bb,
+                    p,
+                    Some(&rest_mask),
+                    z_clear,
+                    &mut moves,
+                    &mut cut_len,
+                );
                 levels.push(bb.min.z);
             }
         }
@@ -772,7 +881,8 @@ pub fn deburr_3d(
             if p.avoid_collisions {
                 if let (Some(k), Some(w), Some(t)) = (kin, world, tool) {
                     if !k.rotary_axes().is_empty() {
-                        let tr = tilt_to_avoid(k, w, t, tip, Vec3::Z, prev_q.as_deref(), &tilt_opts);
+                        let tr =
+                            tilt_to_avoid(k, w, t, tip, Vec3::Z, prev_q.as_deref(), &tilt_opts);
                         if let Some(a) = tr.axis {
                             cur_ax = a;
                             prev_q = tr.joints;

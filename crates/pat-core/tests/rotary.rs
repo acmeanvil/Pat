@@ -63,6 +63,7 @@ fn params() -> RotaryParams {
 
 fn replay(m: &MachineDef, moves: Vec<ClMove>) -> Report {
     let cl = ClProgram {
+        turning: None,
         name: "rotary".into(),
         tool: ClTool {
             number: 1,

@@ -19,7 +19,10 @@ fn load_machine(name: &str) -> MachineDef {
 /// so every 3D strategy (steep walls, flat terraces, concave corner valley) has real geometry!
 fn stepped_part_mesh() -> Mesh {
     let mut m = Mesh::cuboid(Vec3::new(-25.0, -20.0, -20.0), Vec3::new(25.0, 20.0, -8.0));
-    m.append(&Mesh::cuboid(Vec3::new(-25.0, 2.0, -8.0), Vec3::new(25.0, 20.0, 0.0)));
+    m.append(&Mesh::cuboid(
+        Vec3::new(-25.0, 2.0, -8.0),
+        Vec3::new(25.0, 20.0, 0.0),
+    ));
     m
 }
 
@@ -76,11 +79,26 @@ fn m2_deburr_multi_axis_contour_and_rotary_contour() {
 
     // 2. Multi-Axis Contour with tilted normals
     let curves = vec![vec![
-        MultiAxisStation { tip: [-15.0, 0.0, -4.0], axis: [0.0, -0.25, 0.968] },
-        MultiAxisStation { tip: [0.0, 0.0, -4.0], axis: [0.0, -0.25, 0.968] },
-        MultiAxisStation { tip: [15.0, 0.0, -4.0], axis: [0.0, -0.25, 0.968] },
+        MultiAxisStation {
+            tip: [-15.0, 0.0, -4.0],
+            axis: [0.0, -0.25, 0.968],
+        },
+        MultiAxisStation {
+            tip: [0.0, 0.0, -4.0],
+            axis: [0.0, -0.25, 0.968],
+        },
+        MultiAxisStation {
+            tip: [15.0, 0.0, -4.0],
+            axis: [0.0, -0.25, 0.968],
+        },
     ]];
-    let mac = multi_axis_contour(&curves, &kin5, None, None, &MultiAxisContourParams::default());
+    let mac = multi_axis_contour(
+        &curves,
+        &kin5,
+        None,
+        None,
+        &MultiAxisContourParams::default(),
+    );
     assert!(mac.moves.len() >= 5 && mac.cut_length_mm > 25.0);
 
     // 3. 4-Axis Rotary Contour around vmc-4th-a
@@ -107,7 +125,11 @@ fn m2_deburr_multi_axis_contour_and_rotary_contour() {
     let scene = SceneDef::parse(&scene_json).unwrap();
     let kin4 = Kinematics::new(m4.clone(), 90.0).unwrap();
     let world = World::build(&kin4, &scene, None, None).unwrap();
-    let parts: Vec<&Mesh> = world.table_meshes(Role::Part).into_iter().map(|(_, p)| p).collect();
+    let parts: Vec<&Mesh> = world
+        .table_meshes(Role::Part)
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect();
     let sections = world.head_sections(&kin4, Some(2));
     let rc = rotary_contour(
         &parts,

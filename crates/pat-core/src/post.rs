@@ -11,6 +11,8 @@
 //! - [`Dialect::FanucTcp`]: tool centre point output (`G43.4`). XYZ is the
 //!   tool tip in the WCS; the control handles kinematics. Rotary angles still
 //!   come from our inverse kinematics so branch choice stays deterministic.
+//!
+//! Lathe dialects are written by [`crate::lathe_post`].
 
 use crate::kinematics::{KinError, Kinematics, Pose};
 use crate::machine::MachineDef;
@@ -60,7 +62,149 @@ pub struct ClProgram {
     pub spindle_rpm: Option<f64>,
     #[serde(default)]
     pub coolant: bool,
+    /// Spindle and feed data of turning and lathe live-tool programs, which
+    /// need one of the lathe dialects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turning: Option<TurningCl>,
     pub moves: Vec<ClMove>,
+}
+
+/// What a lathe program needs beyond cutter locations.
+///
+/// Feeds in the moves stay in mm/min, worked out from the spindle speed at
+/// the end point of each move, and are converted back when posted per
+/// revolution.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TurningCl {
+    /// The tool turns and the work spindle only positions (C axis). When
+    /// false the work turns.
+    pub live: bool,
+    /// Constant surface speed (m/min). Without it the program's
+    /// `spindle_rpm` is held.
+    pub css_m_min: Option<f64>,
+    /// Spindle speed limit, written as the G50 clamp.
+    pub max_rpm: f64,
+    pub feed_per_rev: bool,
+    /// Run the work spindle in reverse (M4).
+    pub spindle_reverse: bool,
+    /// Dwell wherever a feed move repeats the previous position (s).
+    pub dwell_s: f64,
+    /// Feed moves are synchronised to the spindle with this thread's lead.
+    pub thread: Option<ThreadSpec>,
+}
+
+impl TurningCl {
+    /// Spindle speed with the tool at radius `r`.
+    pub fn rpm_at(&self, fixed: Option<f64>, r: f64) -> f64 {
+        let max = if self.max_rpm > 0.0 {
+            self.max_rpm
+        } else {
+            f64::INFINITY
+        };
+        match self.css_m_min {
+            Some(v) => css_rpm(v, r).min(max),
+            None => fixed.unwrap_or(1000.0).min(max),
+        }
+    }
+}
+
+/// Speed in rev/min for a surface speed `v` (m/min) at radius `r` (mm).
+pub fn css_rpm(v: f64, r: f64) -> f64 {
+    v * 1000.0 / (std::f64::consts::TAU * r.abs().max(1e-3))
+}
+
+/// A single-point thread. Radii are measured on the surface being threaded:
+/// the major radius outside, the minor radius inside.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ThreadSpec {
+    pub lead: f64,
+    pub internal: bool,
+    /// Surface radius at `z_start`.
+    pub r_surface: f64,
+    /// Radius gained per mm travelled toward -Z (negative for an internal
+    /// taper that narrows with depth).
+    pub taper: f64,
+    /// Where the full-depth pass starts, in front of the work.
+    pub z_start: f64,
+    pub z_end: f64,
+    /// Full thread depth (radial).
+    pub height: f64,
+    pub first_depth: f64,
+    pub min_depth: f64,
+    /// Depth left for the finishing passes.
+    pub finish_allowance: f64,
+    pub finish_passes: u32,
+    pub spring_passes: u32,
+    /// Infeed along the flank, measured from the radial direction (degrees).
+    pub infeed_deg: f64,
+    pub profile_deg: f64,
+    /// Radius for the return moves.
+    pub r_clear: f64,
+}
+
+/// One threading pass: start and end as (z, r), and its radial depth.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThreadPass {
+    pub from: [f64; 2],
+    pub to: [f64; 2],
+    pub depth: f64,
+}
+
+impl ThreadSpec {
+    /// Depths of all passes. Each roughing pass removes the same area, so
+    /// the n-th depth is the first times √n, with a minimum step.
+    pub fn depths(&self) -> Vec<f64> {
+        let rough = (self.height - self.finish_allowance).max(0.0);
+        let first = self.first_depth.max(1e-3);
+        let step = self.min_depth.max(2e-3);
+        let (mut out, mut d, mut n) = (Vec::new(), 0.0, 1.0f64);
+        while d < rough - 1e-6 && out.len() < 500 {
+            d = (first * n.sqrt()).max(d + step).min(rough);
+            // Do not leave a sliver for one last roughing pass.
+            if rough - d < 0.25 * step {
+                d = rough;
+            }
+            out.push(d);
+            n += 1.0;
+        }
+        for _ in 0..self.finish_passes.max(1) + self.spring_passes {
+            out.push(self.height);
+        }
+        out
+    }
+
+    fn shift(&self, depth: f64) -> f64 {
+        (self.height - depth) * self.infeed_deg.to_radians().tan()
+    }
+
+    /// Z of the first pass, where a G76 cycle is called from.
+    pub fn cycle_z(&self) -> f64 {
+        self.z_start + self.shift(self.depths()[0])
+    }
+
+    pub fn radius(&self, z: f64, depth: f64) -> f64 {
+        let r = self.r_surface + self.taper * (self.z_start - z);
+        if self.internal {
+            r + depth
+        } else {
+            r - depth
+        }
+    }
+
+    pub fn passes(&self) -> Vec<ThreadPass> {
+        self.depths()
+            .into_iter()
+            .map(|depth| {
+                let z = self.z_start + self.shift(depth);
+                ThreadPass {
+                    from: [z, self.radius(z, depth)],
+                    to: [self.z_end, self.radius(self.z_end, depth)],
+                    depth,
+                }
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +216,50 @@ pub enum Dialect {
     Grbl,
     #[serde(rename = "siemens-840d", alias = "siemens840d")]
     Siemens840d,
+    /// Fanuc lathe, G-code system A (G98/G99 feed modes, G50 speed clamp).
+    FanucLathe,
+    HaasSt,
+    LinuxcncLathe,
+    /// Mazak mill/turn: lathe code for turning, tool centre point control
+    /// for the milling head.
+    MazakMillturn,
+}
+
+/// Dialect names accepted by [`std::str::FromStr`], for messages and schemas.
+pub const DIALECTS: [&str; 9] = [
+    "linuxcnc-joint",
+    "fanuc-tcp",
+    "haas-ngc",
+    "grbl",
+    "siemens-840d",
+    "fanuc-lathe",
+    "haas-st",
+    "linuxcnc-lathe",
+    "mazak-millturn",
+];
+
+impl std::str::FromStr for Dialect {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Dialect, String> {
+        Ok(match s {
+            "linuxcnc-joint" => Dialect::LinuxcncJoint,
+            "fanuc-tcp" => Dialect::FanucTcp,
+            "haas-ngc" => Dialect::HaasNgc,
+            "grbl" => Dialect::Grbl,
+            "siemens-840d" => Dialect::Siemens840d,
+            "fanuc-lathe" => Dialect::FanucLathe,
+            "haas-st" => Dialect::HaasSt,
+            "linuxcnc-lathe" => Dialect::LinuxcncLathe,
+            "mazak-millturn" => Dialect::MazakMillturn,
+            _ => {
+                return Err(format!(
+                    "unknown dialect '{s}' (use {})",
+                    DIALECTS.join(", ")
+                ))
+            }
+        })
+    }
 }
 
 impl Dialect {
@@ -82,11 +270,25 @@ impl Dialect {
             Dialect::HaasNgc => "haas-ngc",
             Dialect::Grbl => "grbl",
             Dialect::Siemens840d => "siemens-840d",
+            Dialect::FanucLathe => "fanuc-lathe",
+            Dialect::HaasSt => "haas-st",
+            Dialect::LinuxcncLathe => "linuxcnc-lathe",
+            Dialect::MazakMillturn => "mazak-millturn",
         }
     }
 
+    pub fn is_lathe(self) -> bool {
+        matches!(
+            self,
+            Dialect::FanucLathe | Dialect::HaasSt | Dialect::LinuxcncLathe | Dialect::MazakMillturn
+        )
+    }
+
     pub fn is_tcp(self) -> bool {
-        matches!(self, Dialect::FanucTcp | Dialect::HaasNgc | Dialect::Siemens840d)
+        matches!(
+            self,
+            Dialect::FanucTcp | Dialect::HaasNgc | Dialect::Siemens840d
+        )
     }
 
     pub fn uses_inverse_time(self) -> bool {
@@ -112,6 +314,9 @@ pub struct PostOptions {
     /// Largest distance an arc may bulge away from each straight segment it
     /// replaces (mm).
     pub arc_sagitta: f64,
+    /// Write threads as one G76 cycle instead of a G32/G33 move per pass
+    /// (lathe dialects).
+    pub thread_cycle: bool,
 }
 
 impl Default for PostOptions {
@@ -125,6 +330,7 @@ impl Default for PostOptions {
             decimals_rotary: 4,
             arcs: true,
             arc_sagitta: 0.02,
+            thread_cycle: false,
         }
     }
 }
@@ -146,11 +352,22 @@ pub enum PostError {
     Empty,
     #[error("CL move {0}: feed must be positive")]
     BadFeed(usize),
+    #[error("{0}")]
+    Unsupported(String),
 }
 
 pub fn post(def: &MachineDef, cl: &ClProgram, opts: &PostOptions) -> Result<PostOutput, PostError> {
     if cl.moves.is_empty() {
         return Err(PostError::Empty);
+    }
+    if opts.dialect.is_lathe() {
+        return crate::lathe_post::post_lathe(def, cl, opts);
+    }
+    if cl.turning.is_some() {
+        return Err(PostError::Unsupported(format!(
+            "dialect {} cannot run a lathe program; use fanuc-lathe, haas-st, linuxcnc-lathe or mazak-millturn",
+            opts.dialect.as_str()
+        )));
     }
     let kin = Kinematics::new(def.clone(), cl.tool.length)?;
     let mut w = Writer::new(&kin, opts);
@@ -333,9 +550,8 @@ impl<'a> Writer<'a> {
                 self.line(&format!("T{} M6", cl.tool.number));
             }
         }
-        match self.opts.dialect {
-            Dialect::LinuxcncJoint => self.line(&format!("G43 H{}", cl.tool.number)),
-            Dialect::FanucTcp | Dialect::HaasNgc | Dialect::Siemens840d | Dialect::Grbl => {}
+        if self.opts.dialect == Dialect::LinuxcncJoint {
+            self.line(&format!("G43 H{}", cl.tool.number));
         }
         if let Some(s) = cl.spindle_rpm {
             self.line(&format!("S{} M3", fmt(s, 0)));
@@ -603,7 +819,7 @@ fn fit_arc(
 /// Circle through the first, middle and last points if every point is
 /// within `tol` of it, no segment's chord is more than `sagitta` from it,
 /// and the points sweep monotonically (< 270°).
-fn circle_fit(
+pub(crate) fn circle_fit(
     p: &[&[f64]],
     x: usize,
     y: usize,
@@ -656,7 +872,7 @@ fn circle_fit(
     (sweep < 1.5 * std::f64::consts::PI).then_some(((ux, uy), sign > 0.0))
 }
 
-fn sanitize(s: &str) -> String {
+pub(crate) fn sanitize(s: &str) -> String {
     s.chars()
         .filter(|c| *c != '(' && *c != ')' && *c != ';')
         .collect()

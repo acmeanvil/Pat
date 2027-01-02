@@ -86,6 +86,7 @@ fn point_to_polyline(p: Vec3, pts: &[Vec3]) -> f64 {
 
 fn roundtrip(m: &MachineDef, moves: Vec<ClMove>, tool_length: f64, dialect: Dialect) {
     let cl = ClProgram {
+        turning: None,
         name: "roundtrip".into(),
         tool: ClTool {
             number: 1,
@@ -160,6 +161,7 @@ fn post_then_simulate_fourth_axis_wrap() {
 fn joint_post_linearises_rotary_moves() {
     let m = machine(TRUNNION_AC);
     let cl = ClProgram {
+        turning: None,
         name: String::new(),
         tool: ClTool {
             number: 1,
@@ -330,6 +332,7 @@ fn arcs_replace_circular_runs() {
         });
     }
     let cl = ClProgram {
+        turning: None,
         name: "arcs".into(),
         tool: ClTool {
             number: 1,

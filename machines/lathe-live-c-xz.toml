@@ -1,0 +1,54 @@
+# Live-tool turning centre: X and Z on the turret, C on the main spindle, no
+# Y axis. Off-centre face work uses polar X/C interpolation.
+name = "Live-tool turning centre (CXZ)"
+description = "Turning centre with C axis and live tooling, X in diameter mode"
+default_tool_length = 60.0
+wcs_origin = [0.0, 0.0, 180.0]
+
+[turning]
+spindle_axis = "C"
+chuck_z = 80.0
+max_rpm = 4500.0
+has_css = true
+has_live_tooling = true
+has_sub_spindle = false
+x_diameter_mode = true
+
+[spindle]
+gauge_point = [240.0, 0.0, 520.0]
+direction = [1.0, 0.0, 0.0]
+
+[[axes]]
+name = "X"
+kind = "linear"
+chain = "head"
+direction = [1.0, 0.0, 0.0]
+min = -270.0
+max = 0.0
+max_rate = 24000.0
+max_accel = 5000.0
+
+[[axes]]
+name = "Z"
+kind = "linear"
+chain = "head"
+direction = [0.0, 0.0, 1.0]
+min = -520.0
+max = 0.0
+max_rate = 30000.0
+max_accel = 5000.0
+
+[[axes]]
+name = "C"
+kind = "rotary"
+chain = "table"
+direction = [0.0, 0.0, -1.0]     # +C brings the part's +C angle under the tool
+point = [0.0, 0.0, 0.0]
+max_rate = 36000.0
+max_accel = 7200.0
+
+[[components]]
+name = "chuck"
+role = "machine"
+attach = "table"
+shape = { type = "cylinder", base = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = 100.0, height = 80.0 }

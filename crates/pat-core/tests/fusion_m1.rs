@@ -38,27 +38,51 @@ fn m1_all_new_2d_and_drilling_strategies() {
         pitch_mm: Some(1.5),
         label: Some("M12x1.5".into()),
     }];
-    let br = bore_helical(&holes, &BoreParams { tool_diameter: 6.0, ..Default::default() });
+    let br = bore_helical(
+        &holes,
+        &BoreParams {
+            tool_diameter: 6.0,
+            ..Default::default()
+        },
+    );
     assert!(br.warnings.is_empty() && br.moves.len() > 100);
 
-    let cp = circular_pocket(&holes, &CircularParams { tool_diameter: 4.0, ..Default::default() });
+    let cp = circular_pocket(
+        &holes,
+        &CircularParams {
+            tool_diameter: 4.0,
+            ..Default::default()
+        },
+    );
     assert!(cp.warnings.is_empty() && cp.moves.len() > 50);
 
-    let tm = thread_mill(&holes, &ThreadMillParams { tool_diameter: 8.0, ..Default::default() });
+    let tm = thread_mill(
+        &holes,
+        &ThreadMillParams {
+            tool_diameter: 8.0,
+            ..Default::default()
+        },
+    );
     assert!(tm.warnings.is_empty() && tm.moves.len() > 100);
 
     // 3. 2D Chamfer, Trace, Engrave
-    let ch = chamfer_2d(&[rect.clone()], &Chamfer2dParams::default());
+    let ch = chamfer_2d(std::slice::from_ref(&rect), &Chamfer2dParams::default());
     assert!(ch.warnings.is_empty() && !ch.moves.is_empty());
 
     let tr = trace_3d(
         &[vec![[0.0, 0.0, 0.0], [20.0, 0.0, -2.0], [20.0, 10.0, -2.0]]],
-        &TraceParams { passes: 2, ..Default::default() },
+        &TraceParams {
+            passes: 2,
+            ..Default::default()
+        },
     );
     assert_eq!(tr.levels.len(), 2);
     assert!(tr.moves.len() >= 10);
 
-    let eg = engrave_vbit(&[vec![[0.0, 0.0], [15.0, 0.0], [15.0, 8.0]]], &EngraveParams::default());
+    let eg = engrave_vbit(
+        &[vec![[0.0, 0.0], [15.0, 0.0], [15.0, 8.0]]],
+        &EngraveParams::default(),
+    );
     assert!(eg.warnings.is_empty() && !eg.moves.is_empty());
 
     // 4. Expanded Drill Cycles: G73 ChipBreak, G82 Dwell, G85 Bore, G86 Ream
@@ -68,8 +92,17 @@ fn m1_all_new_2d_and_drilling_strategies() {
         (DrillCycle::Bore, "G85"),
         (DrillCycle::Ream, "G86"),
     ] {
-        let dr = drill_holes(&holes, &DrillParams { cycle, ..Default::default() });
-        assert!(dr.canned_gcode_hint.contains(code), "{cycle:?} missing {code}");
+        let dr = drill_holes(
+            &holes,
+            &DrillParams {
+                cycle,
+                ..Default::default()
+            },
+        );
+        assert!(
+            dr.canned_gcode_hint.contains(code),
+            "{cycle:?} missing {code}"
+        );
     }
 }
 
@@ -87,8 +120,13 @@ fn m1_all_five_modify_cl_filters() {
         },
     );
     let cl = ClProgram {
+        turning: None,
         name: "modify_test".into(),
-        tool: ClTool { number: 1, length: 90.0, diameter: Some(8.0) },
+        tool: ClTool {
+            number: 1,
+            length: 90.0,
+            diameter: Some(8.0),
+        },
         spindle_rpm: Some(8000.0),
         coolant: true,
         moves: c.moves,
@@ -109,7 +147,12 @@ fn m1_all_five_modify_cl_filters() {
     assert!(trim_res.moves_after < trim_res.moves_before);
 
     // 2. Delete pass 0
-    let del_res = apply_modify(&cl, &ModifyOp::DeletePasses { pass_indices: vec![0] });
+    let del_res = apply_modify(
+        &cl,
+        &ModifyOp::DeletePasses {
+            pass_indices: vec![0],
+        },
+    );
     assert_eq!(del_res.passes_after + 1, del_res.passes_before);
 
     // 3. Leads and Links (clearance Z + lead radius + feed override)
@@ -128,7 +171,11 @@ fn m1_all_five_modify_cl_filters() {
     let rt_res = apply_modify(
         &cl,
         &ModifyOp::ReplaceTool {
-            tool: ClTool { number: 3, length: 110.0, diameter: Some(6.0) },
+            tool: ClTool {
+                number: 3,
+                length: 110.0,
+                diameter: Some(6.0),
+            },
         },
     );
     assert_eq!(rt_res.cl.tool.number, 3);
@@ -137,11 +184,21 @@ fn m1_all_five_modify_cl_filters() {
     // 5. Move Entry Position on a single-level closed contour
     let c1 = contour_2d(
         &[vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]],
-        &ContourParams { z_top: 0.0, z_bottom: -3.0, stepdown: 3.0, ..Default::default() },
+        &ContourParams {
+            z_top: 0.0,
+            z_bottom: -3.0,
+            stepdown: 3.0,
+            ..Default::default()
+        },
     );
     let cl1 = ClProgram {
+        turning: None,
         name: "single_loop".into(),
-        tool: ClTool { number: 1, length: 90.0, diameter: Some(10.0) },
+        tool: ClTool {
+            number: 1,
+            length: 90.0,
+            diameter: Some(10.0),
+        },
         spindle_rpm: Some(8000.0),
         coolant: true,
         moves: c1.moves,

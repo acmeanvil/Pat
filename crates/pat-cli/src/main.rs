@@ -36,7 +36,7 @@ use std::sync::Arc;
 #[command(
     name = "pat",
     version,
-    about = "Open-source 3/4/5-axis CAM core: kinematics, simulation, posting"
+    about = "Open-source milling and turning CAM core: kinematics, simulation, posting"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -330,6 +330,35 @@ enum Cmd {
         #[arg(long, default_value_t = 1.0)]
         margin: f64,
     },
+    /// Lathe operation: turn_face, turn_rough, turn_finish, turn_groove,
+    /// turn_thread, turn_drill, or a live-tool mode such as axial_pocket.
+    /// Prints {cl, summary, stock_profile} as JSON; --gcode also posts it.
+    Turn {
+        op: String,
+        #[arg(short, long)]
+        machine: PathBuf,
+        #[arg(long)]
+        scene: PathBuf,
+        #[arg(long)]
+        tool: u32,
+        /// Parameters as a JSON object, or @FILE.
+        #[arg(long, default_value = "{}")]
+        params: String,
+        /// Output JSON path (default: stdout, unless --gcode is given).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        gcode: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = DialectArg::FanucLathe)]
+        dialect: DialectArg,
+    },
+    /// Spun (revolved) profile of the scene's part, as JSON [z, r] points.
+    Spun {
+        #[arg(short, long)]
+        machine: PathBuf,
+        #[arg(long)]
+        scene: PathBuf,
+    },
     /// Post a CL path (JSON) to G-code.
     Post {
         cl: PathBuf,
@@ -343,6 +372,9 @@ enum Cmd {
         /// Write straight lines only (no G2/G3 arc fitting).
         #[arg(long)]
         no_arcs: bool,
+        /// Write threads as a G76 cycle (lathe dialects).
+        #[arg(long)]
+        thread_cycle: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
@@ -437,6 +469,10 @@ enum DialectArg {
     HaasNgc,
     Grbl,
     Siemens840d,
+    FanucLathe,
+    HaasSt,
+    LinuxcncLathe,
+    MazakMillturn,
 }
 
 fn parse_tool(s: &str) -> Result<(u32, f64), String> {
@@ -496,6 +532,10 @@ fn dialect_of(d: DialectArg) -> Dialect {
         DialectArg::HaasNgc => Dialect::HaasNgc,
         DialectArg::Grbl => Dialect::Grbl,
         DialectArg::Siemens840d => Dialect::Siemens840d,
+        DialectArg::FanucLathe => Dialect::FanucLathe,
+        DialectArg::HaasSt => Dialect::HaasSt,
+        DialectArg::LinuxcncLathe => Dialect::LinuxcncLathe,
+        DialectArg::MazakMillturn => Dialect::MazakMillturn,
     }
 }
 
@@ -668,12 +708,60 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 ExitCode::from(1)
             })
         }
+        Cmd::Turn {
+            op,
+            machine,
+            scene,
+            tool,
+            params,
+            output,
+            gcode,
+            dialect,
+        } => {
+            let m = load_machine(&machine)?;
+            let w = load_world(&machine, &m, Some(&scene))?;
+            let src = match params.strip_prefix('@') {
+                Some(f) => read(Path::new(f))?,
+                None => params,
+            };
+            let p: serde_json::Value =
+                serde_json::from_str(&src).map_err(|e| format!("--params: {e}"))?;
+            let (cl, v) = if op.starts_with("turn_") {
+                let r = pat_core::turning::run_op(&op, &m, &w, tool, &p)?;
+                (r.cl.clone(), r.to_json())
+            } else {
+                let r = pat_core::millturn::millturn_op(&m, &w, tool, &op, &p)?;
+                (r.cl.clone(), r.to_json())
+            };
+            for w in v["summary"]["warnings"].as_array().into_iter().flatten() {
+                eprintln!("warning: {}", w.as_str().unwrap_or_default());
+            }
+            match output {
+                Some(f) => {
+                    std::fs::write(&f, to_json(&v)).map_err(|e| format!("{}: {e}", f.display()))?
+                }
+                None if gcode.is_none() => println!("{}", to_json(&v)),
+                None => {}
+            }
+            if gcode.is_some() {
+                emit_program(&m, &cl, None, gcode, dialect)?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Spun { machine, scene } => {
+            let m = load_machine(&machine)?;
+            let w = load_world(&machine, &m, Some(&scene))?;
+            let v = pat_core::turning::profile_op(Some(&m), Some(&w), &serde_json::Value::Null)?;
+            println!("{}", to_json(&v));
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Post {
             cl,
             machine,
             dialect,
             tolerance,
             no_arcs,
+            thread_cycle,
             output,
         } => {
             let m = load_machine(&machine)?;
@@ -683,6 +771,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 dialect: dialect_of(dialect),
                 tolerance,
                 arcs: !no_arcs,
+                thread_cycle,
                 ..Default::default()
             };
             let out = post(&m, &prog, &opts).map_err(|e| e.to_string())?;
@@ -871,6 +960,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 r.moves
             };
             let cl = ClProgram {
+                turning: None,
                 name: format!("rough T{tool}"),
                 tool: pat_core::post::ClTool {
                     number: tool,
@@ -964,6 +1054,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 r.removed_mm3
             );
             let cl = ClProgram {
+                turning: None,
                 name: format!(
                     "rotary {} T{tool}",
                     if matches!(mode, RotaryMode::Rough) {
@@ -1003,6 +1094,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 .map_err(|e| format!("{}: {e}", paths.display()))?;
             let moves = wrap(&p, &f, m.wcs_origin, radius, depth, 0.5, feed, 3.0);
             let cl = ClProgram {
+                turning: None,
                 name: "wrap".into(),
                 tool: pat_core::post::ClTool {
                     number: tool,
@@ -1083,6 +1175,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             eprintln!("{}", r.summary);
             let cl = ClProgram {
+                turning: None,
                 name: format!("5-axis surface T{tool}"),
                 tool: pat_core::post::ClTool {
                     number: tool,
@@ -1161,6 +1254,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 r.stations, r.max_deviation
             );
             let cl = ClProgram {
+                turning: None,
                 name: format!("swarf T{tool}"),
                 tool: pat_core::post::ClTool {
                     number: tool,
@@ -1246,6 +1340,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 r.max_engagement_ratio * 100.0
             );
             let cl = ClProgram {
+                turning: None,
                 name: format!("trochoidal slot T{tool}"),
                 tool: pat_core::post::ClTool {
                     number: tool,

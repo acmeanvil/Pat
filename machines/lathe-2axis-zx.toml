@@ -1,0 +1,46 @@
+# 2-axis CNC slant-bed lathe. X is the turret's distance from the spindle
+# centreline (programmed as a diameter), Z runs along the spindle away from
+# the chuck. The base frame has its origin on the spindle nose.
+name = "2-axis CNC lathe (ZX)"
+description = "Slant-bed turning centre, rear turret, X in diameter mode"
+default_tool_length = 40.0
+wcs_origin = [0.0, 0.0, 180.0]   # part zero 100 mm in front of the chuck face
+
+[turning]
+spindle_axis = "Z"
+chuck_z = 80.0                   # chuck face in the base frame; Z-100 in the WCS
+max_rpm = 4500.0
+has_css = true
+has_live_tooling = false
+has_sub_spindle = false
+x_diameter_mode = true
+
+[spindle]                        # turret tool pocket; each tool's mount sets its direction
+gauge_point = [220.0, 0.0, 480.0]
+direction = [1.0, 0.0, 0.0]
+
+[[axes]]
+name = "X"
+kind = "linear"
+chain = "head"
+direction = [1.0, 0.0, 0.0]
+min = -250.0
+max = 0.0
+max_rate = 24000.0
+max_accel = 5000.0
+
+[[axes]]
+name = "Z"
+kind = "linear"
+chain = "head"
+direction = [0.0, 0.0, 1.0]
+min = -480.0
+max = 0.0
+max_rate = 30000.0
+max_accel = 5000.0
+
+[[components]]
+name = "chuck"
+role = "machine"
+attach = "table"                 # turns with the work
+shape = { type = "cylinder", base = [0.0, 0.0, 0.0], axis = [0.0, 0.0, 1.0], radius = 100.0, height = 80.0 }

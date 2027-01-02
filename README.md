@@ -35,6 +35,10 @@ the same engine works from the command line or any Python environment.
 - **High-speed machining additions:** load-based feed control, path
   smoothing, G2/G3 arc fitting, trochoidal slotting and constant-engagement
   4-axis roughing.
+- **Turning and mill/turn:** facing, roughing, finishing, grooving, parting,
+  threading and centreline drilling, plus live-tool and B-axis milling on the
+  turned stock. It posts for Fanuc, Haas, LinuxCNC and Mazak lathes, and the
+  simulator checks insert, holder and chuck.
 - **Milestone 7:** a Fusion add-in (`fusion/PatCAM`). It exports a setup,
   generates and verifies toolpaths with Pat, previews them and writes G-code.
   See [fusion/README.md](fusion/README.md). See [docs/architecture.md](docs/architecture.md) for the
@@ -51,48 +55,55 @@ for the market research behind it.
 | `crates/pat-py` | Python module `pat` (for the Fusion add-in and scripting) |
 | `crates/pat-mcp` | MCP server for AI agents (`pat-mcp`) |
 | `fusion/` | Fusion add-in (`PatCAM`), its tests and build script |
-| `machines/` | Example machine definitions (table-table, head-table, head-head, 4th axis, 3-axis) |
+| `machines/` | Example machine definitions (table-table, head-table, head-head, 4th axis, 3-axis, lathes, mill/turn) |
 | `examples/` | Sample CL path and G-code |
 
 ## Quick start
 
 ```sh
 cargo test
-cargo run -- machine machines/trunnion-ac.toml
+cargo run --bin pat -- machine machines/trunnion-ac.toml
 
 # Post a 5-axis cutter-location path, then verify the result
-cargo run -- post examples/cone-sweep.cl.json -m machines/trunnion-ac.toml -o /tmp/cone.ngc
-cargo run -- check /tmp/cone.ngc -m machines/trunnion-ac.toml --tool 1=100
+cargo run --bin pat -- post examples/cone-sweep.cl.json -m machines/trunnion-ac.toml -o /tmp/cone.ngc
+cargo run --bin pat -- check /tmp/cone.ngc -m machines/trunnion-ac.toml --tool 1=100
 
 # See what the checker catches
-cargo run -- check examples/bad-trunnion.ngc -m machines/trunnion-ac.toml --tool 1=100
+cargo run --bin pat -- check examples/bad-trunnion.ngc -m machines/trunnion-ac.toml --tool 1=100
 
 # Kinematics
-cargo run -- ik -m machines/trunnion-ac.toml --tip 0,0,0 --axis 0,0.5,0.866 --tool-length 100
+cargo run --bin pat -- ik -m machines/trunnion-ac.toml --tip 0,0,0 --axis 0,0.5,0.866 --tool-length 100
 
 # Collisions: tools, vise and part from a setup file, plus the machine's own geometry
-cargo run -- check examples/vise-crash.ngc -m machines/trunnion-ac.toml --scene examples/vise-setup.toml
+cargo run --bin pat -- check examples/vise-crash.ngc -m machines/trunnion-ac.toml --scene examples/vise-setup.toml
 
 # Smallest tilt that clears the clamp, with an explanation
-cargo run -- tilt -m machines/trunnion-ac.toml --scene examples/vise-setup.toml --tool 1 --tip 0,15,0
+cargo run --bin pat -- tilt -m machines/trunnion-ac.toml --scene examples/vise-setup.toml --tool 1 --tip 0,15,0
 
 # Automatic 3+2 roughing, then verify with collision and stock simulation
-cargo run --release -- orient -m machines/trunnion-ac.toml --scene examples/overhang-setup.toml --tool 1
-cargo run --release -- rough -m machines/trunnion-ac.toml --scene examples/overhang-setup.toml --tool 1 --auto --gcode /tmp/overhang.ngc
-cargo run --release -- check /tmp/overhang.ngc -m machines/trunnion-ac.toml --scene examples/overhang-setup.toml --stock
+cargo run --release --bin pat -- orient -m machines/trunnion-ac.toml --scene examples/overhang-setup.toml --tool 1
+cargo run --release --bin pat -- rough -m machines/trunnion-ac.toml --scene examples/overhang-setup.toml --tool 1 --auto --gcode /tmp/overhang.ngc
+cargo run --release --bin pat -- check /tmp/overhang.ngc -m machines/trunnion-ac.toml --scene examples/overhang-setup.toml --stock
 
 # Continuous 4-axis: rough a square bar from round stock, engrave text on a cylinder
-cargo run --release -- rotary rough -m machines/vmc-4th-a.toml --scene examples/square-bar-4th.toml --tool 1 --gcode /tmp/bar.ngc
-cargo run --release -- check /tmp/bar.ngc -m machines/vmc-4th-a.toml --scene examples/square-bar-4th.toml --stock
-cargo run --release -- wrap examples/wrap-text.json -m machines/vmc-4th-a.toml --radius 14 --depth 0.3 --gcode /tmp/engrave.ngc
+cargo run --release --bin pat -- rotary rough -m machines/vmc-4th-a.toml --scene examples/square-bar-4th.toml --tool 1 --gcode /tmp/bar.ngc
+cargo run --release --bin pat -- check /tmp/bar.ngc -m machines/vmc-4th-a.toml --scene examples/square-bar-4th.toml --stock
+cargo run --release --bin pat -- wrap examples/wrap-text.json -m machines/vmc-4th-a.toml --radius 14 --depth 0.3 --gcode /tmp/engrave.ngc
 
 # High-speed trochoidal slot (loops become G2/G3 arcs)
-cargo run --release -- slot -m machines/vmc-3axis.toml --line "-35,0;35,0" --width 12 --z-bottom -10 --gcode /tmp/slot.ngc
+cargo run --release --bin pat -- slot -m machines/vmc-3axis.toml --line "-35,0;35,0" --width 12 --z-bottom -10 --gcode /tmp/slot.ngc
 
 # Simultaneous 5-axis: finish a bump with the axis following the surface (avoiding a clamp), then swarf a sloped wall
-cargo run --release -- surface -m machines/trunnion-ac.toml --scene examples/bump-5axis.toml --tool 1 --stepover 1 --step 1 --gcode /tmp/bump.ngc
-cargo run --release -- check /tmp/bump.ngc -m machines/trunnion-ac.toml --scene examples/bump-5axis.toml --stock
-cargo run --release -- swarf examples/wall-rails.json -m machines/trunnion-ac.toml --scene examples/bump-5axis.toml --tool 2 --side right --gcode /tmp/swarf.ngc
+cargo run --release --bin pat -- surface -m machines/trunnion-ac.toml --scene examples/bump-5axis.toml --tool 1 --stepover 1 --step 1 --gcode /tmp/bump.ngc
+cargo run --release --bin pat -- check /tmp/bump.ngc -m machines/trunnion-ac.toml --scene examples/bump-5axis.toml --stock
+cargo run --release --bin pat -- swarf examples/wall-rails.json -m machines/trunnion-ac.toml --scene examples/bump-5axis.toml --tool 2 --side right --gcode /tmp/swarf.ngc
+
+# Lathe: rough a shaft from bar with G96/G99 code, then verify it
+cargo run --release --bin pat -- turn turn_rough -m machines/lathe-2axis-zx.toml --scene examples/lathe-shaft-setup.toml --tool 1 --params '{"stepdown": 2}' --gcode /tmp/shaft.nc
+cargo run --release --bin pat -- check /tmp/shaft.nc -m machines/lathe-2axis-zx.toml --scene examples/lathe-shaft-setup.toml --stock
+
+# Live tooling: a hexagon on the front of the bar
+cargo run --release --bin pat -- turn axial_contour -m machines/lathe-live-c-xz.toml --scene examples/lathe-shaft-setup.toml --tool 11 --params '{"flats": {"sides": 6, "across_flats": 30}, "depth": 1}' --gcode /tmp/hex.nc
 ```
 
 Add `--json` to `check` or `machine` for machine-readable output. Use

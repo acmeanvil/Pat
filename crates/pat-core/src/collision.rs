@@ -30,7 +30,9 @@
 //! body is found with a point-in-mesh test, which needs a closed surface.
 
 use crate::geom::{cylinder_hits_triangle, Aabb, Bvh, Mesh};
+use crate::insert::{Insert, TurningInsertDef};
 use crate::kinematics::{Kinematics, Link};
+use crate::machine::ToolMount;
 use crate::math::{Iso, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -68,8 +70,33 @@ pub struct ToolDef {
     pub name: String,
     /// Tip to spindle gauge line (mm); this is the kinematic tool length.
     pub gauge_length: f64,
-    /// Sections from the tip upward.
+    /// Sections from the tip upward. Several cutter sections of different
+    /// diameters describe a form tool. Optional for turning tools, whose
+    /// shape comes from `turning`.
+    #[serde(default)]
     pub segments: Vec<ToolSegment>,
+    /// Insert geometry, for turning tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turning: Option<TurningInsertDef>,
+    /// How the tool sits in a lathe turret. Default: along Z for boring and
+    /// face-grooving tools, along X for other turning tools; for drills and
+    /// live tools the program decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount: Option<ToolMount>,
+}
+
+impl ToolDef {
+    /// The mount that the definition fixes, if it does.
+    pub fn fixed_mount(&self) -> Option<ToolMount> {
+        self.mount.or_else(|| {
+            let t = self.turning.as_ref()?;
+            Some(if t.internal || t.face {
+                ToolMount::Axial
+            } else {
+                ToolMount::Radial
+            })
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -156,6 +183,9 @@ impl SceneDef {
     }
 }
 
+/// Convex outline in the (z, x) plane.
+pub type Outline = Vec<[f64; 2]>;
+
 /// One cylinder of a tool, in the tool frame (tip at origin, +Z up).
 #[derive(Clone, Copy, Debug)]
 struct Cyl {
@@ -169,6 +199,10 @@ struct Cyl {
 pub struct ToolAssembly {
     pub def: ToolDef,
     cyls: Vec<Cyl>,
+    insert: Option<Insert>,
+    /// Turning holder as a solid around the tip (base-frame directions), for
+    /// checks against bodies that do not turn with the work.
+    holder_solid: Option<(Mesh, Bvh)>,
 }
 
 impl ToolAssembly {
@@ -207,7 +241,91 @@ impl ToolAssembly {
             }
             z += s.length;
         }
-        Ok(ToolAssembly { def, cyls })
+        let insert = match &def.turning {
+            Some(t) => Some(
+                Insert::new(t, def.gauge_length)
+                    .map_err(|e| format!("tool T{}: {e}", def.number))?,
+            ),
+            None => None,
+        };
+        let holder_solid = insert.as_ref().map(|i| {
+            let m = i.holder_mesh();
+            let b = Bvh::build(&m);
+            (m, b)
+        });
+        Ok(ToolAssembly {
+            def,
+            cyls,
+            insert,
+            holder_solid,
+        })
+    }
+
+    /// Insert and holder outline, for turning tools.
+    pub fn insert(&self) -> Option<&Insert> {
+        self.insert.as_ref()
+    }
+
+    /// Cutter sections of a form tool as (height above the tip, shape), or
+    /// empty when one [`Self::cutter_shape`] describes the whole cutter.
+    pub fn form_sections(&self) -> Vec<(f64, crate::stock::CutterShape)> {
+        let cut: Vec<&ToolSegment> = self
+            .def
+            .segments
+            .iter()
+            .filter(|s| s.kind == SegmentKind::Cutter)
+            .collect();
+        let d0 = cut.first().and_then(|s| s.diameter);
+        if d0.is_some() && cut.iter().all(|s| s.diameter == d0) {
+            return Vec::new();
+        }
+        let (mut out, mut z) = (Vec::new(), 0.0);
+        for s in &self.def.segments {
+            if s.kind == SegmentKind::Cutter {
+                let (a, b) = match (s.diameter, s.diameter_bottom, s.diameter_top) {
+                    (Some(d), _, _) => (d, d),
+                    (None, Some(a), Some(b)) => (a, b),
+                    _ => (0.0, 0.0),
+                };
+                // Steps of at most 0.25 mm in radius, at the mean radius.
+                let n = (((b - a).abs() / 0.5).ceil() as usize).clamp(1, 64);
+                let h = s.length / n as f64;
+                for k in 0..n {
+                    let d = a + (b - a) * (k as f64 + 0.5) / n as f64;
+                    let rc = if k == 0 {
+                        s.corner_radius.unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    out.push((
+                        z + h * k as f64,
+                        crate::stock::CutterShape {
+                            radius: d / 2.0,
+                            corner_radius: rc.clamp(0.0, d / 2.0).min(h),
+                            flute_length: h,
+                        },
+                    ));
+                }
+            }
+            z += s.length;
+        }
+        out
+    }
+
+    /// Outlines in the (z, x) plane, relative to the tip, of a tool standing
+    /// on the centreline of a turning workpiece: (cutting, not cutting).
+    pub fn centre_outlines(&self) -> (Vec<Outline>, Vec<Outline>) {
+        let (mut cut, mut rest) = (Vec::new(), Vec::new());
+        for c in &self.cyls {
+            let (a, b, r) = (c.z0, c.z0 + c.height, c.radius);
+            let o = vec![[a, -r], [b, -r], [b, r], [a, r]];
+            if c.kind == SegmentKind::Cutter {
+                cut.push(o);
+            } else {
+                rest.push(o);
+            }
+        }
+        (cut, rest)
     }
 
     /// Cutting geometry for material removal: radius and corner radius of
@@ -451,6 +569,17 @@ impl World {
         out
     }
 
+    /// Bodies that turn with the work spindle (everything on the table side),
+    /// with their meshes in WCS coordinates of `wcs_origin`.
+    pub fn spinning_bodies(&self, wcs_origin: Vec3) -> Vec<(&str, Role, Mesh)> {
+        let to_wcs = Iso::translation(-wcs_origin);
+        self.bodies
+            .iter()
+            .filter(|b| b.collide && matches!(b.link, Link::Table(_)))
+            .map(|b| (b.name.as_str(), b.role, b.mesh.transformed(&to_wcs)))
+            .collect()
+    }
+
     pub fn bodies(&self) -> impl Iterator<Item = (&str, Role)> {
         self.bodies.iter().map(|b| (b.name.as_str(), b.role))
     }
@@ -463,6 +592,25 @@ impl World {
         tool: Option<u32>,
         class: MoveClass,
         margin: f64,
+    ) -> Vec<Contact> {
+        self.check_with(kin, q, tool, class, margin, false)
+    }
+
+    /// [`Self::check`] while the work spindle turns: the tool is only checked
+    /// against bodies that stand still. Bodies on the table side sweep their
+    /// full revolution, which the simulator checks in the (z, x) plane.
+    pub fn check_spinning(&self, kin: &Kinematics, q: &[f64], tool: Option<u32>) -> Vec<Contact> {
+        self.check_with(kin, q, tool, MoveClass::Feed, 0.0, true)
+    }
+
+    fn check_with(
+        &self,
+        kin: &Kinematics,
+        q: &[f64],
+        tool: Option<u32>,
+        class: MoveClass,
+        margin: f64,
+        spinning: bool,
     ) -> Vec<Contact> {
         let mut out = Vec::new();
         let placements: Vec<Iso> = self
@@ -477,7 +625,23 @@ impl World {
                 if !b.collide || b.role == Role::Stock || b.group == Group::Head {
                     continue;
                 }
+                if spinning && matches!(b.link, Link::Table(_)) {
+                    continue;
+                }
                 let to_local = place.inverse().then(&tool_iso);
+                if let Some((m, bvh)) = &asm.holder_solid {
+                    let at = place.inverse().then(&Iso::translation(tool_iso.t));
+                    if Bvh::meshes_intersect((&b.mesh, &b.bvh), (m, bvh), &at)
+                        || b.bvh.contains(&b.mesh, at.apply_point(m.vertices[0]))
+                    {
+                        out.push(Contact {
+                            a: format!("T{} holder", asm.def.number),
+                            b: b.name.clone(),
+                            role: b.role,
+                        });
+                    }
+                    continue;
+                }
                 for kind in [SegmentKind::Holder, SegmentKind::Shank, SegmentKind::Cutter] {
                     let cutting_part = kind == SegmentKind::Cutter && b.role == Role::Part;
                     if cutting_part && class == MoveClass::Feed {

@@ -46,15 +46,14 @@ pub fn inspect_passes(cl: &ClProgram) -> Vec<ClPass> {
                 z_min = 0.0;
                 z_max = 0.0;
             }
-            let start_xy = feed_tips
-                .first()
-                .map(|p| [p.x, p.y])
-                .unwrap_or([0.0, 0.0]);
+            let start_xy = feed_tips.first().map(|p| [p.x, p.y]).unwrap_or([0.0, 0.0]);
             let is_closed = feed_tips.len() >= 4
                 && feed_tips
                     .first()
                     .zip(feed_tips.last())
-                    .is_some_and(|(a, b)| (a.x - b.x).hypot(a.y - b.y) < 0.25 && (a.z - b.z).abs() < 0.25);
+                    .is_some_and(|(a, b)| {
+                        (a.x - b.x).hypot(a.y - b.y) < 0.25 && (a.z - b.z).abs() < 0.25
+                    });
             ClPass {
                 index,
                 start_move: s,
@@ -122,9 +121,7 @@ pub enum ModifyOp {
         clearance_z: f64,
     },
     /// Remove selected 0-based pass indices.
-    DeletePasses {
-        pass_indices: Vec<usize>,
-    },
+    DeletePasses { pass_indices: Vec<usize> },
     /// Adjust clearance Z, lead-in/out tangent extension, and optional feed multiplier/override.
     LeadsAndLinks {
         #[serde(default)]
@@ -137,9 +134,7 @@ pub enum ModifyOp {
         feed_override: Option<f64>,
     },
     /// Swap tool definition (number, gauge length, diameter) without regenerating geometry.
-    ReplaceTool {
-        tool: ClTool,
-    },
+    ReplaceTool { tool: ClTool },
     /// Rotate a closed pass's starting point to the vertex nearest `target_xy`.
     MoveEntryPosition {
         pass_index: usize,
@@ -190,9 +185,7 @@ pub fn apply_modify(cl: &ClProgram, op: &ModifyOp) -> ModifyResult {
     let passes_before = inspect_passes(cl).len();
     let moves_before = cl.moves.len();
     let mut out = cl.clone();
-    let summary: String;
-
-    match op {
+    let summary = match op {
         ModifyOp::Trim {
             boundary,
             keep_inside,
@@ -267,11 +260,15 @@ pub fn apply_modify(cl: &ClProgram, op: &ModifyOp) -> ModifyResult {
                 }
             }
             out.moves = new_moves;
-            summary = format!(
+            format!(
                 "Trimmed CL ({}) to {} moves",
-                if *keep_inside { "keep inside" } else { "keep outside" },
+                if *keep_inside {
+                    "keep inside"
+                } else {
+                    "keep outside"
+                },
                 out.moves.len()
-            );
+            )
         }
 
         ModifyOp::DeletePasses { pass_indices } => {
@@ -286,7 +283,7 @@ pub fn apply_modify(cl: &ClProgram, op: &ModifyOp) -> ModifyResult {
                 new_moves.extend_from_slice(&cl.moves[s..e]);
             }
             out.moves = new_moves;
-            summary = format!("Deleted {removed} pass(es)");
+            format!("Deleted {removed} pass(es)")
         }
 
         ModifyOp::LeadsAndLinks {
@@ -363,22 +360,22 @@ pub fn apply_modify(cl: &ClProgram, op: &ModifyOp) -> ModifyResult {
                 }
             }
             out.moves = new_moves;
-            summary = format!(
+            format!(
                 "Updated leads & links (lead R={:.2} mm{})",
                 lead_radius,
                 clearance_z.map_or(String::new(), |z| format!(", clearance Z={z:.1}"))
-            );
+            )
         }
 
         ModifyOp::ReplaceTool { tool } => {
             out.tool = tool.clone();
-            summary = format!(
+            format!(
                 "Replaced tool with T{} (L={:.1} mm{})",
                 tool.number,
                 tool.length,
                 tool.diameter
                     .map_or(String::new(), |d| format!(", Ø{d:.2} mm"))
-            );
+            )
         }
 
         ModifyOp::MoveEntryPosition {
@@ -403,13 +400,15 @@ pub fn apply_modify(cl: &ClProgram, op: &ModifyOp) -> ModifyResult {
                     if (p0.x - p1.x).hypot(p0.y - p1.y) < 0.25 && (p0.z - p1.z).abs() < 0.25 {
                         // Drop duplicate closing point, rotate to closest vertex, re-close
                         let loop_moves = &slice[first_k..last_k];
-                        if let Some((best_i, _)) = loop_moves.iter().enumerate().min_by(|(_, a), (_, b)| {
-                            let pa = a.pose().tip;
-                            let pb = b.pose().tip;
-                            let da = (pa.x - target_xy[0]).hypot(pa.y - target_xy[1]);
-                            let db = (pb.x - target_xy[0]).hypot(pb.y - target_xy[1]);
-                            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                        }) {
+                        if let Some((best_i, _)) =
+                            loop_moves.iter().enumerate().min_by(|(_, a), (_, b)| {
+                                let pa = a.pose().tip;
+                                let pb = b.pose().tip;
+                                let da = (pa.x - target_xy[0]).hypot(pa.y - target_xy[1]);
+                                let db = (pb.x - target_xy[0]).hypot(pb.y - target_xy[1]);
+                                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                        {
                             let new_start = loop_moves[best_i].pose().tip;
                             let mut rebuilt = Vec::with_capacity(slice.len());
                             // Rewrite leading rapid approaches to new_start XY
@@ -442,16 +441,16 @@ pub fn apply_modify(cl: &ClProgram, op: &ModifyOp) -> ModifyResult {
                     }
                 }
             }
-            summary = if moved {
+            if moved {
                 format!(
                     "Moved entry of pass #{pass_index} toward ({:.1}, {:.1})",
                     target_xy[0], target_xy[1]
                 )
             } else {
                 format!("Pass #{pass_index} is not a closed horizontal loop; entry unchanged")
-            };
+            }
         }
-    }
+    };
 
     let passes_after = inspect_passes(&out).len();
     let moves_after = out.moves.len();

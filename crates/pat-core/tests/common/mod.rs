@@ -7,6 +7,9 @@ pub const HEAD_TABLE_BC: &str = include_str!("../../../../machines/head-table-bc
 pub const HEAD_HEAD_CA: &str = include_str!("../../../../machines/head-head-ca.toml");
 pub const VMC_4TH_A: &str = include_str!("../../../../machines/vmc-4th-a.toml");
 pub const VMC_3AXIS: &str = include_str!("../../../../machines/vmc-3axis.toml");
+pub const LATHE_ZX: &str = include_str!("../../../../machines/lathe-2axis-zx.toml");
+pub const LATHE_CXZ: &str = include_str!("../../../../machines/lathe-live-c-xz.toml");
+pub const MILLTURN: &str = include_str!("../../../../machines/millturn-cyzb-sub.toml");
 
 pub fn machine(src: &str) -> MachineDef {
     MachineDef::from_toml(src).expect("example machine is valid")

@@ -362,6 +362,86 @@ impl Kinematics {
             .ok_or(KinError::NoSolutionInLimits)
     }
 
+    /// Inverse kinematics for lathes. Without a usable Y axis, a tool
+    /// parallel to the spindle reaches off-centre points by turning C (polar
+    /// positioning), which [`Self::inverse`] leaves undefined. X may pass
+    /// the centreline so that paths through the centre do not spin C.
+    pub fn inverse_turn(&self, pose: &Pose, prev: Option<&[f64]>) -> Result<IkSolution, KinError> {
+        let axis = pose.axis.normalized().ok_or(KinError::ZeroAxis)?;
+        let c = self.def.axes.iter().position(|a| {
+            a.is_rotary() && a.chain == Chain::Table && a.direction.z.abs() > 1.0 - 1e-9
+        });
+        let (Some(c), true, false) = (c, self.def.y_locked(), self.def.has_head_rotary()) else {
+            return self.inverse(pose, prev);
+        };
+        if axis.z.abs() < 1.0 - 1e-9 {
+            return self.inverse(pose, prev);
+        }
+        if self.def.spindle.direction.angle_to(axis) > ORIENT_TOL {
+            return Err(KinError::OrientationUnreachable(axis.x, axis.y, axis.z));
+        }
+        let held = prev.map_or(0.0, |p| p[c]);
+        let base = prev
+            .map(|p| p.to_vec())
+            .unwrap_or_else(|| vec![0.0; self.axis_count()]);
+        // Was the tool on the far side of the centreline?
+        let negative = prev.is_some_and(|p| {
+            let mut q = p.to_vec();
+            q[c] = 0.0;
+            self.forward(&q).tip.x < -1e-6
+        });
+        let angles = if pose.tip.x.hypot(pose.tip.y) < 1e-6 {
+            vec![(held, negative)]
+        } else {
+            let a =
+                -self.def.axes[c].direction.z.signum() * pose.tip.y.atan2(pose.tip.x).to_degrees();
+            vec![(a, false), (a + 180.0, true)]
+        };
+        let mut best: Option<(f64, IkSolution)> = None;
+        for (a, neg) in angles {
+            for deg in self.wrap_candidates(c, a, Some(held)) {
+                let mut q = base.clone();
+                q[c] = deg;
+                let q = self
+                    .solve_linear(&q, pose.tip)
+                    .ok_or(KinError::LinearSingular)?;
+                if !self.limit_violations(&q).is_empty() {
+                    continue;
+                }
+                let cost = (deg - held).abs() + if neg == negative { 0.0 } else { 179.9 };
+                if best.as_ref().is_none_or(|b| cost < b.0) {
+                    best = Some((
+                        cost,
+                        IkSolution {
+                            joints: q,
+                            within_limits: true,
+                            singular: false,
+                        },
+                    ));
+                }
+            }
+        }
+        best.map(|b| b.1).ok_or(KinError::NoSolutionInLimits)
+    }
+
+    /// Index of the work spindle's C axis, if the machine has one.
+    pub fn work_spindle_axis(&self) -> Option<usize> {
+        self.table
+            .iter()
+            .copied()
+            .find(|&i| self.def.axes[i].is_rotary() && self.def.axes[i].direction.z.abs() > 0.999)
+    }
+
+    /// Tool tip where a lathe's X, Y and Z words put it: as if the work
+    /// spindle stood at C0.
+    pub fn lathe_tip(&self, q: &[f64]) -> Vec3 {
+        let mut q = q.to_vec();
+        if let Some(c) = self.work_spindle_axis() {
+            q[c] = 0.0;
+        }
+        self.forward(&q).tip
+    }
+
     /// Inverse kinematics with the primary rotary (the one that becomes
     /// undefined at the singularity) held at its value in `prev`. The other
     /// rotary takes the angle that brings the tool axis closest to the one

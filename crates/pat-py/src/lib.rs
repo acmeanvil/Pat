@@ -38,7 +38,9 @@ use pat_core::orient::{select_orientations, OrientOptions};
 use pat_core::plan::{auto_rough, stock_from_world, AutoRoughParams};
 use pat_core::post::ClTool;
 use pat_core::post::{post as post_cl, ClProgram, PostOptions};
-use pat_core::rotary::{rotary_contour, rotary_finish, rotary_rough, wrap, RotaryFrame, RotaryParams};
+use pat_core::rotary::{
+    rotary_contour, rotary_finish, rotary_rough, wrap, RotaryFrame, RotaryParams,
+};
 use pat_core::rough::{machining_frame, rough_with, RoughParams};
 use pat_core::sim::{machine_trace, simulate, SimOptions};
 use pat_core::slot::{trochoidal_slot, SlotParams};
@@ -261,6 +263,7 @@ fn rough(
         (r.moves, summary)
     };
     let cl = ClProgram {
+        turning: None,
         name: format!("rough T{tool}"),
         tool: ClTool {
             number: tool,
@@ -296,6 +299,7 @@ fn face_mill(
     let fp: FaceParams = opts(Some(params_json))?;
     let r = run_face_mill(&fp);
     let cl = ClProgram {
+        turning: None,
         name: format!("2D Face T{tool_number}"),
         tool: ClTool {
             number: tool_number,
@@ -329,6 +333,7 @@ fn contour_2d(
     let cp: ContourParams = opts(params_json)?;
     let r = run_contour_2d(&loops, &cp);
     let cl = ClProgram {
+        turning: None,
         name: format!("2D Contour T{tool_number}"),
         tool: ClTool {
             number: tool_number,
@@ -362,6 +367,7 @@ fn pocket_2d(
     let pp: PocketParams = opts(params_json)?;
     let r = run_pocket_2d(&boundary, &pp);
     let cl = ClProgram {
+        turning: None,
         name: format!("2D Pocket T{tool_number}"),
         tool: ClTool {
             number: tool_number,
@@ -395,6 +401,7 @@ fn drill(
     let dp: DrillParams = opts(params_json)?;
     let r = drill_holes(&holes, &dp);
     let cl = ClProgram {
+        turning: None,
         name: format!("Drill ({:?}) T{tool_number}", dp.cycle),
         tool: ClTool {
             number: tool_number,
@@ -429,6 +436,7 @@ fn slot(
     let sp: SlotParams = opts(params_json)?;
     let r = trochoidal_slot(&centerline, &sp);
     let cl = ClProgram {
+        turning: None,
         name: format!("Trochoidal Slot T{tool_number}"),
         tool: ClTool {
             number: tool_number,
@@ -469,6 +477,7 @@ fn adaptive_2d(
     let ap: Adaptive2dParams = opts(params_json)?;
     let r = run_adaptive_2d(&boundary, &islands, &ap);
     let cl = ClProgram {
+        turning: None,
         name: format!("2D Adaptive T{tool_number}"),
         tool: ClTool {
             number: tool_number,
@@ -501,6 +510,7 @@ fn bore(
     let bp: BoreParams = opts(params_json)?;
     let r = bore_helical(&holes, &bp);
     let cl = ClProgram {
+        turning: None,
         name: format!("2D Bore T{tool_number}"),
         tool: ClTool {
             number: tool_number,
@@ -533,6 +543,7 @@ fn circular(
     let cp: CircularParams = opts(params_json)?;
     let r = circular_pocket(&holes, &cp);
     let cl = ClProgram {
+        turning: None,
         name: format!("2D Circular T{tool_number}"),
         tool: ClTool {
             number: tool_number,
@@ -565,6 +576,7 @@ fn thread_mill(
     let tp: ThreadMillParams = opts(params_json)?;
     let r = run_thread_mill(&holes, &tp);
     let cl = ClProgram {
+        turning: None,
         name: format!("2D Thread Mill T{tool_number}"),
         tool: ClTool {
             number: tool_number,
@@ -597,6 +609,7 @@ fn chamfer_2d(
     let cp: Chamfer2dParams = opts(params_json)?;
     let r = run_chamfer_2d(&loops, &cp);
     let cl = ClProgram {
+        turning: None,
         name: format!("2D Chamfer T{tool_number}"),
         tool: ClTool {
             number: tool_number,
@@ -630,6 +643,7 @@ fn trace(
     let tp: TraceParams = opts(params_json)?;
     let r = trace_3d(&paths, &tp);
     let cl = ClProgram {
+        turning: None,
         name: format!("Trace T{tool_number}"),
         tool: ClTool {
             number: tool_number,
@@ -663,6 +677,7 @@ fn engrave(
     let ep: EngraveParams = opts(params_json)?;
     let r = engrave_vbit(&paths, &ep);
     let cl = ClProgram {
+        turning: None,
         name: format!("2D Engrave T{tool_number}"),
         tool: ClTool {
             number: tool_number,
@@ -731,8 +746,15 @@ fn finish_3d(
         .into_iter()
         .map(|(_, p)| p)
         .collect();
-    let r = run_finish_3d(&parts, m.wcs_origin, mode_enum, &fp, project_paths.as_deref());
+    let r = run_finish_3d(
+        &parts,
+        m.wcs_origin,
+        mode_enum,
+        &fp,
+        project_paths.as_deref(),
+    );
     let cl = ClProgram {
+        turning: None,
         name: format!("3D {mode} T{tool}"),
         tool: ClTool {
             number: tool,
@@ -779,6 +801,7 @@ fn deburr(
     dp.cutter = cutter;
     let r = deburr_3d(&edges, Some(&k), Some(&w), Some(tool), &dp);
     let cl = ClProgram {
+        turning: None,
         name: format!("3D Deburr T{tool}"),
         tool: ClTool {
             number: tool,
@@ -823,6 +846,7 @@ fn multi_axis_contour(
     let mp: MultiAxisContourParams = opts(params_json)?;
     let r = run_multi_axis_contour(&curves, &k, Some(&w), Some(tool), &mp);
     let cl = ClProgram {
+        turning: None,
         name: format!("Multi-Axis Contour T{tool}"),
         tool: ClTool {
             number: tool,
@@ -888,6 +912,7 @@ fn rotary(
         }
     };
     let cl = ClProgram {
+        turning: None,
         name: format!("rotary {mode} T{tool}"),
         tool: ClTool {
             number: tool,
@@ -964,6 +989,7 @@ fn surface(
         .collect();
     let r = surface_finish(&parts, &k, Some(&w), Some(tool), m.wcs_origin, &sp);
     let cl = ClProgram {
+        turning: None,
         name: format!("5-axis surface T{tool}"),
         tool: ClTool {
             number: tool,
@@ -1086,6 +1112,211 @@ fn inverse(
     serde_json::to_string(&k.inverse_all(&pose, prev.as_deref()).map_err(err)?).map_err(err)
 }
 
+fn turning(
+    op: &str,
+    machine_src: &str,
+    scene_src: &str,
+    tool: u32,
+    params_json: Option<&str>,
+    scene_dir: Option<&str>,
+    machine_dir: Option<&str>,
+) -> PyResult<String> {
+    let m = machine(machine_src)?;
+    let w = world(&m, Some(scene_src), scene_dir, machine_dir)?;
+    let p: serde_json::Value = opts(params_json)?;
+    let r = pat_core::turning::run_op(op, &m, &w, tool, &p).map_err(err)?;
+    serde_json::to_string(&r.to_json()).map_err(err)
+}
+
+/// Outer and bore profile of the part as [z, r] points around the turning
+/// axis. `params_json` may give `od_profile` / `id_profile`, or a `mesh`
+/// {vertices, indices} with its `axis`; otherwise the scene's part is used.
+#[pyfunction]
+#[pyo3(signature = (machine_src=None, scene_src=None, params_json=None, scene_dir=None, machine_dir=None))]
+fn spun_profile(
+    machine_src: Option<&str>,
+    scene_src: Option<&str>,
+    params_json: Option<&str>,
+    scene_dir: Option<&str>,
+    machine_dir: Option<&str>,
+) -> PyResult<String> {
+    let m = machine_src.map(machine).transpose()?;
+    let w = match (&m, scene_src) {
+        (Some(m), Some(s)) => Some(world(m, Some(s), scene_dir, machine_dir)?),
+        (None, Some(_)) => return Err(err("a scene also needs machine_src")),
+        _ => None,
+    };
+    let p: serde_json::Value = opts(params_json)?;
+    let r = pat_core::turning::profile_op(m.as_ref(), w.as_ref(), &p).map_err(err)?;
+    serde_json::to_string(&r).map_err(err)
+}
+
+/// Face the front of the work (lathe). `params_json` holds TurnParams;
+/// returns JSON {cl, summary, stock_profile, stock_mesh?} with the stock left
+/// behind (the mesh, in WCS, when `return_stock_mesh` is set).
+#[pyfunction]
+#[pyo3(signature = (machine_src, scene_src, tool, params_json=None, scene_dir=None, machine_dir=None))]
+fn turn_face(
+    machine_src: &str,
+    scene_src: &str,
+    tool: u32,
+    params_json: Option<&str>,
+    scene_dir: Option<&str>,
+    machine_dir: Option<&str>,
+) -> PyResult<String> {
+    turning(
+        "turn_face",
+        machine_src,
+        scene_src,
+        tool,
+        params_json,
+        scene_dir,
+        machine_dir,
+    )
+}
+
+/// Rough the outside ("od") or bore ("id") in level passes. `params_json` holds TurnParams;
+/// returns JSON {cl, summary, stock_profile, stock_mesh?} with the stock left
+/// behind (the mesh, in WCS, when `return_stock_mesh` is set).
+#[pyfunction]
+#[pyo3(signature = (machine_src, scene_src, tool, params_json=None, scene_dir=None, machine_dir=None))]
+fn turn_rough(
+    machine_src: &str,
+    scene_src: &str,
+    tool: u32,
+    params_json: Option<&str>,
+    scene_dir: Option<&str>,
+    machine_dir: Option<&str>,
+) -> PyResult<String> {
+    turning(
+        "turn_rough",
+        machine_src,
+        scene_src,
+        tool,
+        params_json,
+        scene_dir,
+        machine_dir,
+    )
+}
+
+/// Finish the outside or bore along the profile, nose radius compensated. `params_json` holds TurnParams;
+/// returns JSON {cl, summary, stock_profile, stock_mesh?} with the stock left
+/// behind (the mesh, in WCS, when `return_stock_mesh` is set).
+#[pyfunction]
+#[pyo3(signature = (machine_src, scene_src, tool, params_json=None, scene_dir=None, machine_dir=None))]
+fn turn_finish(
+    machine_src: &str,
+    scene_src: &str,
+    tool: u32,
+    params_json: Option<&str>,
+    scene_dir: Option<&str>,
+    machine_dir: Option<&str>,
+) -> PyResult<String> {
+    turning(
+        "turn_finish",
+        machine_src,
+        scene_src,
+        tool,
+        params_json,
+        scene_dir,
+        machine_dir,
+    )
+}
+
+/// Groove the outside, bore or face, or part off (`part_off`). `params_json` holds TurnParams;
+/// returns JSON {cl, summary, stock_profile, stock_mesh?} with the stock left
+/// behind (the mesh, in WCS, when `return_stock_mesh` is set).
+#[pyfunction]
+#[pyo3(signature = (machine_src, scene_src, tool, params_json=None, scene_dir=None, machine_dir=None))]
+fn turn_groove(
+    machine_src: &str,
+    scene_src: &str,
+    tool: u32,
+    params_json: Option<&str>,
+    scene_dir: Option<&str>,
+    machine_dir: Option<&str>,
+) -> PyResult<String> {
+    turning(
+        "turn_groove",
+        machine_src,
+        scene_src,
+        tool,
+        params_json,
+        scene_dir,
+        machine_dir,
+    )
+}
+
+/// Single-point threading, straight or tapered (`npt`). `params_json` holds TurnParams;
+/// returns JSON {cl, summary, stock_profile, stock_mesh?} with the stock left
+/// behind (the mesh, in WCS, when `return_stock_mesh` is set).
+#[pyfunction]
+#[pyo3(signature = (machine_src, scene_src, tool, params_json=None, scene_dir=None, machine_dir=None))]
+fn turn_thread(
+    machine_src: &str,
+    scene_src: &str,
+    tool: u32,
+    params_json: Option<&str>,
+    scene_dir: Option<&str>,
+    machine_dir: Option<&str>,
+) -> PyResult<String> {
+    turning(
+        "turn_thread",
+        machine_src,
+        scene_src,
+        tool,
+        params_json,
+        scene_dir,
+        machine_dir,
+    )
+}
+
+/// Spot, drill, peck or bore on the centreline. `params_json` holds TurnParams;
+/// returns JSON {cl, summary, stock_profile, stock_mesh?} with the stock left
+/// behind (the mesh, in WCS, when `return_stock_mesh` is set).
+#[pyfunction]
+#[pyo3(signature = (machine_src, scene_src, tool, params_json=None, scene_dir=None, machine_dir=None))]
+fn turn_drill(
+    machine_src: &str,
+    scene_src: &str,
+    tool: u32,
+    params_json: Option<&str>,
+    scene_dir: Option<&str>,
+    machine_dir: Option<&str>,
+) -> PyResult<String> {
+    turning(
+        "turn_drill",
+        machine_src,
+        scene_src,
+        tool,
+        params_json,
+        scene_dir,
+        machine_dir,
+    )
+}
+
+/// Live-tool operation on a lathe or mill/turn centre: axial_pocket,
+/// axial_contour, axial_drill, radial_drill, radial_slot, wrapped_contour,
+/// b_axis_3plus2, b_axis_surface or subspindle_transfer. Returns JSON
+/// {cl, summary, stock_profile?, stock_mesh?}.
+#[pyfunction]
+#[pyo3(signature = (machine_src, scene_src, tool, mode, params_json=None, scene_dir=None, machine_dir=None))]
+fn millturn_op(
+    machine_src: &str,
+    scene_src: &str,
+    tool: u32,
+    mode: &str,
+    params_json: Option<&str>,
+    scene_dir: Option<&str>,
+    machine_dir: Option<&str>,
+) -> PyResult<String> {
+    let m = machine(machine_src)?;
+    let w = world(&m, Some(scene_src), scene_dir, machine_dir)?;
+    let p: serde_json::Value = opts(params_json)?;
+    let r = pat_core::millturn::millturn_op(&m, &w, tool, mode, &p).map_err(err)?;
+    serde_json::to_string(&r.to_json()).map_err(err)
+}
+
 /// A stateful Pat workspace: the same tools the MCP server offers to AI
 /// agents (load_machine, load_scene, rough, surface_finish, ...), with the
 /// same safety rules. Every generated program is verified by simulation and
@@ -1156,6 +1387,14 @@ fn pat_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(swarf_wall, m)?)?;
     m.add_function(wrap_pyfunction!(forward, m)?)?;
     m.add_function(wrap_pyfunction!(inverse, m)?)?;
+    m.add_function(wrap_pyfunction!(spun_profile, m)?)?;
+    m.add_function(wrap_pyfunction!(turn_face, m)?)?;
+    m.add_function(wrap_pyfunction!(turn_rough, m)?)?;
+    m.add_function(wrap_pyfunction!(turn_finish, m)?)?;
+    m.add_function(wrap_pyfunction!(turn_groove, m)?)?;
+    m.add_function(wrap_pyfunction!(turn_thread, m)?)?;
+    m.add_function(wrap_pyfunction!(turn_drill, m)?)?;
+    m.add_function(wrap_pyfunction!(millturn_op, m)?)?;
     m.add_class::<PySession>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())

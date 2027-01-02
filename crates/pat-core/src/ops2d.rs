@@ -291,14 +291,23 @@ pub fn face_mill(p: &FaceParams) -> Op2dResult {
     let mut warnings = Vec::new();
     let r = (p.tool_diameter * 0.5).max(0.5);
     let stepover = p.stepover.clamp(0.2, p.tool_diameter * 0.95);
-    let over = if p.overhang > 0.0 { p.overhang } else { r * 1.15 };
+    let over = if p.overhang > 0.0 {
+        p.overhang
+    } else {
+        r * 1.15
+    };
     let x0 = p.x_min.min(p.x_max) - over;
     let x1 = p.x_min.max(p.x_max) + over;
     let y0 = p.y_min.min(p.y_max);
     let y1 = p.y_min.max(p.y_max);
     if (x1 - x0) < 1e-3 || (y1 - y0) < 1e-3 {
         warnings.push("face mill region is degenerate".into());
-        return Op2dResult { moves, levels: vec![], cut_length_mm: 0.0, warnings };
+        return Op2dResult {
+            moves,
+            levels: vec![],
+            cut_length_mm: 0.0,
+            warnings,
+        };
     }
 
     let levels = z_levels(p.z_top, p.z_bottom, p.stepdown);
@@ -312,7 +321,7 @@ pub fn face_mill(p: &FaceParams) -> Op2dResult {
             ys.push(y);
             y += stepover;
         }
-        if ys.last().map_or(true, |&ly| y1 - ly > r * 0.35) {
+        if ys.last().is_none_or(|&ly| y1 - ly > r * 0.35) {
             ys.push(y1);
         }
     }
@@ -375,7 +384,14 @@ pub fn contour_2d(loops: &[Vec<[f64; 2]>], p: &ContourParams) -> Op2dResult {
         push_rapid(&mut moves, start[0], start[1], z_clear);
         for &z in &levels {
             push_rapid(&mut moves, start[0], start[1], z + 1.5);
-            push_feed(&mut moves, start[0], start[1], z, p.plunge_feed, &mut cut_len);
+            push_feed(
+                &mut moves,
+                start[0],
+                start[1],
+                z,
+                p.plunge_feed,
+                &mut cut_len,
+            );
             for pt in path.iter().skip(1) {
                 push_feed(&mut moves, pt[0], pt[1], z, p.feed, &mut cut_len);
             }
@@ -400,13 +416,23 @@ pub fn pocket_2d(boundary: &[[f64; 2]], p: &PocketParams) -> Op2dResult {
     let ccw = ensure_ccw(boundary);
     if ccw.len() < 3 {
         warnings.push("pocket boundary requires at least 3 points".into());
-        return Op2dResult { moves, levels: vec![], cut_length_mm: 0.0, warnings };
+        return Op2dResult {
+            moves,
+            levels: vec![],
+            cut_length_mm: 0.0,
+            warnings,
+        };
     }
     let r = (p.tool_diameter * 0.5).max(0.25);
     let inner = offset_polygon_ccw(&ccw, -(r + p.leave));
     if poly_signed_area(&inner) <= 1e-2 {
         warnings.push("cutter is too large for pocket boundary".into());
-        return Op2dResult { moves, levels: vec![], cut_length_mm: 0.0, warnings };
+        return Op2dResult {
+            moves,
+            levels: vec![],
+            cut_length_mm: 0.0,
+            warnings,
+        };
     }
 
     let mut y_min = f64::INFINITY;
@@ -462,7 +488,14 @@ pub fn pocket_2d(boundary: &[[f64; 2]], p: &PocketParams) -> Op2dResult {
         if spans.is_empty() {
             push_rapid(&mut moves, start[0], start[1], z_clear);
             push_rapid(&mut moves, start[0], start[1], z + 1.5);
-            push_feed(&mut moves, start[0], start[1], z, p.plunge_feed, &mut cut_len);
+            push_feed(
+                &mut moves,
+                start[0],
+                start[1],
+                z,
+                p.plunge_feed,
+                &mut cut_len,
+            );
         } else {
             push_feed(&mut moves, start[0], start[1], z, p.feed, &mut cut_len);
         }
@@ -567,7 +600,12 @@ pub fn drill_holes(holes: &[HoleSpec], p: &DrillParams) -> DrillResult {
                 if idx == 0 {
                     canned_lines.push(format!(
                         "G98 G82 X{:.3} Y{:.3} Z{:.3} R{:.3} P{:.2} F{:.1}",
-                        h.x, h.y, target_z, r_plane, p.dwell_s.max(0.1), feed
+                        h.x,
+                        h.y,
+                        target_z,
+                        r_plane,
+                        p.dwell_s.max(0.1),
+                        feed
                     ));
                 } else {
                     canned_lines.push(format!("X{:.3} Y{:.3}", h.x, h.y));
@@ -576,7 +614,11 @@ pub fn drill_holes(holes: &[HoleSpec], p: &DrillParams) -> DrillResult {
             DrillCycle::Bore | DrillCycle::Ream => {
                 push_feed(&mut moves, h.x, h.y, target_z, feed, &mut cut_len);
                 push_feed(&mut moves, h.x, h.y, r_plane, feed, &mut cut_len);
-                let gcode_num = if matches!(p.cycle, DrillCycle::Bore) { 85 } else { 86 };
+                let gcode_num = if matches!(p.cycle, DrillCycle::Bore) {
+                    85
+                } else {
+                    86
+                };
                 if idx == 0 {
                     canned_lines.push(format!(
                         "G98 G{gcode_num} X{:.3} Y{:.3} Z{:.3} R{:.3} F{:.1}",
@@ -640,8 +682,7 @@ fn point_in_poly_2d(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
     for i in 0..n {
         let (xi, yi) = (poly[i][0], poly[i][1]);
         let (xj, yj) = (poly[j][0], poly[j][1]);
-        if ((yi > p[1]) != (yj > p[1]))
-            && (p[0] < (xj - xi) * (p[1] - yi) / (yj - yi + 1e-18) + xi)
+        if ((yi > p[1]) != (yj > p[1])) && (p[0] < (xj - xi) * (p[1] - yi) / (yj - yi + 1e-18) + xi)
         {
             inside = !inside;
         }
@@ -715,7 +756,12 @@ pub fn adaptive_2d(
     let ccw = ensure_ccw(boundary);
     if ccw.len() < 3 {
         warnings.push("2D adaptive boundary requires at least 3 points".into());
-        return Op2dResult { moves, levels: vec![], cut_length_mm: 0.0, warnings };
+        return Op2dResult {
+            moves,
+            levels: vec![],
+            cut_length_mm: 0.0,
+            warnings,
+        };
     }
     let r = (p.tool_diameter * 0.5).max(0.5);
     let res = p.resolution.clamp(0.2, r * 0.35);
@@ -766,7 +812,12 @@ pub fn adaptive_2d(
     let ar = adaptive_clear(&allowed, &material, &ap);
     if ar.passes.is_empty() {
         warnings.push("cutter is too large for 2D adaptive region".into());
-        return Op2dResult { moves, levels: vec![], cut_length_mm: 0.0, warnings };
+        return Op2dResult {
+            moves,
+            levels: vec![],
+            cut_length_mm: 0.0,
+            warnings,
+        };
     }
 
     let levels = z_levels(p.z_top, p.z_bottom, p.stepdown);
@@ -796,7 +847,8 @@ pub fn adaptive_2d(
                         let steps = turns * 24;
                         for k in 1..=steps {
                             let th = (k as f64 / 24.0) * std::f64::consts::TAU;
-                            let hz = p.z_top + 1.0 + (z - p.z_top - 1.0) * (k as f64 / steps as f64);
+                            let hz =
+                                p.z_top + 1.0 + (z - p.z_top - 1.0) * (k as f64 / steps as f64);
                             push_feed(
                                 &mut moves,
                                 c[0] + hr * th.cos(),
@@ -811,7 +863,14 @@ pub fn adaptive_2d(
                 }
                 PassKind::Link => {
                     for pt in &pass.pts {
-                        push_feed(&mut moves, pt[0], pt[1], z + 0.3, p.feed * 1.4, &mut cut_len);
+                        push_feed(
+                            &mut moves,
+                            pt[0],
+                            pt[1],
+                            z + 0.3,
+                            p.feed * 1.4,
+                            &mut cut_len,
+                        );
                     }
                     if let Some(last) = pass.pts.last() {
                         push_feed(&mut moves, last[0], last[1], z, p.feed, &mut cut_len);
@@ -870,8 +929,15 @@ pub fn bore_helical(holes: &[HoleSpec], p: &BoreParams) -> Op2dResult {
     let r_tool = (p.tool_diameter * 0.5).max(0.25);
     let pitch = p.pitch.max(0.2);
 
-    let z_max = holes.iter().map(|h| h.z_top).fold(f64::NEG_INFINITY, f64::max);
-    let z_clear = if z_max.is_finite() { z_max + p.clearance.max(3.0) } else { p.clearance.max(5.0) };
+    let z_max = holes
+        .iter()
+        .map(|h| h.z_top)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let z_clear = if z_max.is_finite() {
+        z_max + p.clearance.max(3.0)
+    } else {
+        p.clearance.max(5.0)
+    };
 
     for h in holes {
         let r_helix = h.diameter_mm * 0.5 - r_tool - p.leave;
@@ -890,7 +956,14 @@ pub fn bore_helical(holes: &[HoleSpec], p: &BoreParams) -> Op2dResult {
 
         push_rapid(&mut moves, h.x, h.y, z_clear);
         push_rapid(&mut moves, h.x, h.y, h.z_top + 1.5);
-        push_feed(&mut moves, h.x + r_helix, h.y, h.z_top + 0.5, p.feed * 0.6, &mut cut_len);
+        push_feed(
+            &mut moves,
+            h.x + r_helix,
+            h.y,
+            h.z_top + 0.5,
+            p.feed * 0.6,
+            &mut cut_len,
+        );
 
         // CCW helical ramp down (climb milling internal bore)
         for k in 1..=total_steps {
@@ -967,8 +1040,15 @@ pub fn circular_pocket(holes: &[HoleSpec], p: &CircularParams) -> Op2dResult {
     let r_tool = (p.tool_diameter * 0.5).max(0.25);
     let stepover = p.stepover.clamp(0.3, p.tool_diameter * 0.75);
 
-    let z_max = holes.iter().map(|h| h.z_top).fold(f64::NEG_INFINITY, f64::max);
-    let z_clear = if z_max.is_finite() { z_max + p.clearance.max(3.0) } else { p.clearance.max(5.0) };
+    let z_max = holes
+        .iter()
+        .map(|h| h.z_top)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let z_clear = if z_max.is_finite() {
+        z_max + p.clearance.max(3.0)
+    } else {
+        p.clearance.max(5.0)
+    };
 
     for h in holes {
         let r_max = h.diameter_mm * 0.5 - r_tool - p.leave;
@@ -1055,8 +1135,15 @@ pub fn thread_mill(holes: &[HoleSpec], p: &ThreadMillParams) -> Op2dResult {
     let mut levels = Vec::new();
     let r_tool = (p.tool_diameter * 0.5).max(0.25);
 
-    let z_max = holes.iter().map(|h| h.z_top).fold(f64::NEG_INFINITY, f64::max);
-    let z_clear = if z_max.is_finite() { z_max + p.clearance.max(3.0) } else { p.clearance.max(5.0) };
+    let z_max = holes
+        .iter()
+        .map(|h| h.z_top)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let z_clear = if z_max.is_finite() {
+        z_max + p.clearance.max(3.0)
+    } else {
+        p.clearance.max(5.0)
+    };
 
     for h in holes {
         let pitch = h.pitch_mm.unwrap_or(p.pitch_mm).max(0.25);
@@ -1081,7 +1168,11 @@ pub fn thread_mill(holes: &[HoleSpec], p: &ThreadMillParams) -> Op2dResult {
         levels.push(h.z_bottom);
 
         // Climb milling bottom-up right-hand thread runs CCW; top-down runs CW
-        let dir = if p.right_hand == p.bottom_up { 1.0 } else { -1.0 };
+        let dir = if p.right_hand == p.bottom_up {
+            1.0
+        } else {
+            -1.0
+        };
 
         push_rapid(&mut moves, h.x, h.y, z_clear);
         push_rapid(&mut moves, h.x, h.y, z_start);
@@ -1090,7 +1181,14 @@ pub fn thread_mill(holes: &[HoleSpec], p: &ThreadMillParams) -> Op2dResult {
             let frac = k as f64 / 8.0;
             let r_in = r_orb * frac;
             let th = dir * (frac - 1.0) * 0.5;
-            push_feed(&mut moves, h.x + r_in * th.cos(), h.y + r_in * th.sin(), z_start, p.feed * 0.6, &mut cut_len);
+            push_feed(
+                &mut moves,
+                h.x + r_in * th.cos(),
+                h.y + r_in * th.sin(),
+                z_start,
+                p.feed * 0.6,
+                &mut cut_len,
+            );
         }
         for k in 1..=total_steps {
             let frac = k as f64 / total_steps as f64;
@@ -1201,14 +1299,23 @@ pub fn trace_3d(paths: &[Vec<[f64; 3]>], p: &TraceParams) -> Op2dResult {
 
     if paths.is_empty() {
         warnings.push("no paths provided for trace operation".into());
-        return Op2dResult { moves, levels, cut_length_mm: 0.0, warnings };
+        return Op2dResult {
+            moves,
+            levels,
+            cut_length_mm: 0.0,
+            warnings,
+        };
     }
 
     let z_max = paths
         .iter()
         .flat_map(|pl| pl.iter().map(|pt| pt[2]))
         .fold(f64::NEG_INFINITY, f64::max);
-    let z_clear = if z_max.is_finite() { z_max + p.clearance.max(3.0) } else { p.clearance.max(5.0) };
+    let z_clear = if z_max.is_finite() {
+        z_max + p.clearance.max(3.0)
+    } else {
+        p.clearance.max(5.0)
+    };
     let n_passes = p.passes.max(1);
     let sd = p.stepdown.max(0.1);
 
@@ -1222,9 +1329,23 @@ pub fn trace_3d(paths: &[Vec<[f64; 3]>], p: &TraceParams) -> Op2dResult {
             let s = poly[0];
             push_rapid(&mut moves, s[0], s[1], z_clear);
             push_rapid(&mut moves, s[0], s[1], s[2] + z_off + 1.5);
-            push_feed(&mut moves, s[0], s[1], s[2] + z_off, p.plunge_feed, &mut cut_len);
+            push_feed(
+                &mut moves,
+                s[0],
+                s[1],
+                s[2] + z_off,
+                p.plunge_feed,
+                &mut cut_len,
+            );
             for pt in poly.iter().skip(1) {
-                push_feed(&mut moves, pt[0], pt[1], pt[2] + z_off, p.feed, &mut cut_len);
+                push_feed(
+                    &mut moves,
+                    pt[0],
+                    pt[1],
+                    pt[2] + z_off,
+                    p.feed,
+                    &mut cut_len,
+                );
             }
             let e = *poly.last().unwrap();
             push_rapid(&mut moves, e[0], e[1], z_clear);

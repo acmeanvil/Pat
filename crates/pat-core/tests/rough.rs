@@ -87,6 +87,7 @@ fn replay(
     tool_d: f64,
 ) -> pat_core::sim::Report {
     let cl = ClProgram {
+        turning: None,
         name: "rough".into(),
         tool: ClTool {
             number: 1,
@@ -302,6 +303,7 @@ fn automatic_three_plus_two_roughs_under_an_overhang() {
     // Post and replay on the real machine model (spindle housing, cradle and
     // platter geometry included) with stock simulation.
     let cl = ClProgram {
+        turning: None,
         name: "auto 3+2".into(),
         tool: ClTool {
             number: 1,

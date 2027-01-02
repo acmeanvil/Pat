@@ -548,6 +548,43 @@ impl Voxels {
             .map(|d| -d)
     }
 
+    /// Visit the centre and z index of every occupied voxel.
+    pub fn for_each(&self, mut f: impl FnMut(Vec3, usize)) {
+        for k in 0..self.n[2] {
+            for j in 0..self.n[1] {
+                for i in 0..self.n[0] {
+                    if self.get(i, j, k) {
+                        f(self.center(i, j, k), k);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Clear every voxel for which `cut(z, r)` holds, with z and r measured
+    /// from `axis`, a point on a turning axis along Z. This carries turned
+    /// material ([`crate::spun::TurnStock2D`]) over to the 3D stock. Returns
+    /// the number of voxels removed.
+    pub fn revolve_remove(&mut self, axis: Vec3, cut: impl Fn(f64, f64) -> bool) -> usize {
+        let mut hit = Vec::new();
+        for k in 0..self.n[2] {
+            for j in 0..self.n[1] {
+                for i in 0..self.n[0] {
+                    if self.get(i, j, k) {
+                        let c = self.center(i, j, k) - axis;
+                        if cut(c.z, c.x.hypot(c.y)) {
+                            hit.push((i, j, k));
+                        }
+                    }
+                }
+            }
+        }
+        for &(i, j, k) in &hit {
+            self.set(i, j, k, false);
+        }
+        hit.len()
+    }
+
     /// Extract a boundary surface triangle mesh of the occupied voxels (two
     /// outward-oriented triangles for each exposed voxel face).
     pub fn to_surface_mesh(&self) -> Mesh {

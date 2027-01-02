@@ -36,9 +36,30 @@ claude mcp add pat -- /path/to/Pat/target/release/pat-mcp --root /path/to/your/j
 | `rotary` | Continuous 4-axis roughing (constant-engagement adaptive or helical) or finishing. |
 | `surface_finish` | Simultaneous 5-axis finishing with tool-axis control and collision avoidance. |
 | `swarf` | Flank milling of a ruled wall from two rails. |
+| `spun_profile` | Outer and bore profile of a turned part as `[z, r]` points, with chuck and stock size. |
+| `turn_face`, `turn_rough`, `turn_finish` | Lathe facing, and roughing and finishing of the outside or bore. |
+| `turn_groove` | Outside, bore and face grooves, and parting off. |
+| `turn_thread` | Single-point threads, straight or tapered (NPT). |
+| `turn_drill` | Spot, drill, peck and bore on the spindle centreline. |
+| `millturn_op` | Live tools: face pockets, contours and holes, cross holes and slots, wrapped paths, B-axis 3+2 and surface work, and the setup for a sub-spindle transfer. |
 | `tilt` | Smallest collision-free tilt at a point, and what blocks the preferred axis. |
 | `inverse_kinematics` | All joint solutions for a tool pose. |
 | `get_program`, `save_program` | Inspect a generated program; write its G-code. |
+
+### Lathes
+
+Turning and mill/turn tools need a machine with a `[turning]` section
+(`machines/lathe-2axis-zx.toml`, `lathe-live-c-xz.toml`,
+`millturn-cyzb-sub.toml`) and part zero on the spindle centreline. Each call
+plans from the setup's stock. To follow on from an earlier operation, pass its
+program number as `stock_from_program`: the next plan and its verification
+start from the stock that program left, so live tools rest-machine the turned
+part.
+
+A feature that the part model does not have (a cross hole, a chamfer on the
+parted edge) is reported as a gouge. Use a part model that includes it.
+`subspindle_transfer` returns the second-side setup; the handover itself is
+not simulated.
 
 ## Safety rules
 

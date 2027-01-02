@@ -74,6 +74,7 @@ fn world_for(m: &MachineDef, extra: &str, len: f64) -> (Kinematics, World) {
 
 fn replay(m: &MachineDef, extra: &str, tool: u32, len: f64, moves: Vec<ClMove>) -> Report {
     let cl = ClProgram {
+        turning: None,
         name: "5x".into(),
         tool: ClTool {
             number: tool,
